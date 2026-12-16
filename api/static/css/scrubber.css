@@ -1,0 +1,280 @@
+/* runDetail/scrubber.css — exchange timeline + minimap + HUD.
+ *
+ * Layout, top to bottom inside #scrubber-mount (all built once by
+ * scrubber.js's mountScrubber):
+ *     .scrub-legend   hint text + color legend
+ *     .scrub-tw       the centered, edge-faded strip of per-exchange pills
+ *     #scrub-minimap  whole-history bar, click/drag to scrub
+ *     .hud            nav buttons · caption · find · filters toggle
+ *     #scrub-filters  filter chips (hidden while empty)
+ *
+ * Every tick color is driven by ONE custom property, --rail-accent, set by
+ * the accent-* classes just below, so legend/strip/minimap/tooltip/chips
+ * can't drift apart. Accent names are stageStatus.js's primaryAccent().
+ */
+
+:is(.scrub-dot-ticks, .scrub-tip-ticks, .scrub-legend-items, .ch) .accent-green,
+#scrub-minimap i.accent-green   { --rail-accent: var(--c-green); }
+:is(.scrub-dot-ticks, .scrub-tip-ticks, .scrub-legend-items, .ch) .accent-blue,
+#scrub-minimap i.accent-blue    { --rail-accent: var(--c-blue); }
+:is(.scrub-dot-ticks, .scrub-tip-ticks, .scrub-legend-items, .ch) .accent-orange,
+#scrub-minimap i.accent-orange  { --rail-accent: var(--c-orange); }
+:is(.scrub-dot-ticks, .scrub-tip-ticks, .scrub-legend-items, .ch) .accent-red,
+#scrub-minimap i.accent-red     { --rail-accent: var(--c-red); }
+:is(.scrub-dot-ticks, .scrub-tip-ticks, .scrub-legend-items, .ch) .accent-purple,
+#scrub-minimap i.accent-purple  { --rail-accent: var(--c-purple); }
+
+/* ── Legend row ───────────────────────────────────────────────────────── */
+.scrub-legend {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 9px 16px 0;
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+.scrub-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.scrub-hint b { color: var(--text-secondary); font-weight: 600; }
+.scrub-legend-items { display: flex; flex-wrap: wrap; gap: 4px 12px; flex-shrink: 0; }
+.scrub-legend-items span { display: flex; align-items: center; gap: 5px; }
+.scrub-legend-items i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--rail-accent, var(--c-grey));
+}
+
+/* ── Timeline strip ───────────────────────────────────────────────────── */
+/* .scrub-tl is absolutely positioned at left:50% and slid by translateX so the
+   selected pill sits dead-center; scrubber.js measures the pill to compute the
+   offset. The mask fades the far ends so the strip reads as "more this way". */
+.scrub-tw {
+  position: relative;
+  height: 40px;
+  margin-top: 4px;
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 25%, #000 75%, transparent);
+          mask-image: linear-gradient(90deg, transparent, #000 25%, #000 75%, transparent);
+}
+.scrub-tw::after {            /* the baseline the pills sit on */
+  content: "";
+  position: absolute;
+  left: 0; right: 0; top: 19px;
+  height: 1px;
+  background: var(--divider);
+}
+.scrub-tl {
+  position: absolute;
+  left: 50%;
+  top: 4px;
+  display: flex;
+  transition: transform .4s cubic-bezier(.22, 1, .36, 1);
+  will-change: transform;
+}
+
+.scrub-dot {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  min-width: 30px;
+  height: 32px;
+  padding: 0 5px;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+  transition: opacity var(--dur-med) var(--ease), transform var(--dur-med) var(--ease);
+}
+.scrub-dot-ticks {
+  display: flex;
+  gap: 1px;
+  transition: transform var(--dur-med) var(--ease);
+}
+.scrub-dot-ticks i {
+  display: block;
+  width: 3px;
+  height: 9px;
+  border-radius: 1px;
+  background: var(--rail-accent, var(--c-grey));
+}
+.scrub-dot.selected .scrub-dot-ticks { transform: scale(1.5); }
+.scrub-dot.selected::after {   /* underline under the selected pill */
+  content: "";
+  position: absolute;
+  bottom: 3px;
+  width: 20px;
+  height: 2px;
+  border-radius: 1px;
+  background: var(--text-primary);
+}
+.scrub-dot.is-replan::before { /* ◆ above a re-plan exchange */
+  content: "";
+  position: absolute;
+  top: 3px;
+  width: 5px;
+  height: 5px;
+  background: var(--text-primary);
+  transform: rotate(45deg);
+  opacity: .8;
+}
+.scrub-dot.dim { opacity: .12 !important; }
+
+/* ── Minimap: one mark per exchange ───────────────────────────────────── */
+#scrub-minimap {
+  display: flex;
+  justify-content: center;
+  gap: 1px;
+  height: 12px;
+  margin: 8px 16px;
+  cursor: pointer;
+  touch-action: none;
+  overflow-x: clip;            /* keep many-exchange runs from scrolling sideways; y stays visible for the ◆ */
+}
+#scrub-minimap:empty { display: none; }
+#scrub-minimap i {
+  position: relative;
+  flex: 1 1 0;
+  min-width: 1px;
+  max-width: 16px;
+  border-radius: 1px;
+  background: var(--rail-accent, var(--c-green));
+  opacity: .8;
+}
+#scrub-minimap i:hover:not(.dim) { opacity: 1; filter: brightness(1.15); }
+#scrub-minimap i.selected { opacity: 1; z-index: 1; box-shadow: 0 0 0 2px var(--text-primary); }
+#scrub-minimap i.dim { opacity: .08; }
+#scrub-minimap.filtering i:not(.dim) { opacity: 1; }
+#scrub-minimap i.is-replan::before {
+  content: "";
+  position: absolute;
+  top: -6px;
+  left: 50%;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  background: var(--text-primary);
+  transform: rotate(45deg);
+}
+
+/* ── HUD ──────────────────────────────────────────────────────────────── */
+.hud {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px 10px;
+}
+.hb { display: flex; gap: 3px; flex-shrink: 0; }
+.hb button {
+  display: flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid var(--glass-border);
+  border-radius: 6px;
+  background: none;
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+.hb button:hover { color: var(--text-primary); border-color: var(--text-tertiary); }
+
+#scrub-cap {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#scrub-cap span { color: var(--text-tertiary); }
+
+#scrub-q {
+  width: 130px;
+  padding: 3px 10px;
+  font-size: 12px;
+  border-radius: var(--r-control);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-fill);
+  color: var(--text-primary);
+}
+#scrub-q:focus { outline: none; border-color: var(--c-blue); }
+
+.hbtn {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 11px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--glass-border);
+  background: none;
+  color: var(--text-secondary);
+}
+.hbtn:hover { color: var(--text-primary); border-color: var(--text-tertiary); }
+.hbtn.on { color: var(--c-blue); background: var(--c-blue-dim); border-color: var(--c-blue-border); }
+.hbtn .icon { width: 12px; height: 12px; }
+
+/* ── Filter panel ─────────────────────────────────────────────────────── */
+.scrub-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--divider);
+  background: var(--glass-fill);
+}
+#scrub-filters:empty { display: none; }
+.fg { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.fg > span { margin-right: 2px; font-size: 10px; color: var(--text-tertiary); text-transform: uppercase; letter-spacing: .06em; }
+
+.ch {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 10px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  border-radius: var(--r-pill);
+  border: 1px solid var(--glass-border);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+.ch:hover { color: var(--text-primary); border-color: var(--text-tertiary); }
+.ch.on { color: var(--c-blue); background: var(--c-blue-dim); border-color: var(--c-blue-border); }
+.ch.excluding.on { color: var(--c-red); background: var(--c-red-dim); border-color: var(--c-red-border); }
+.ch.clr { color: var(--c-red); border-color: var(--c-red-border); margin-left: auto; }
+.ch i { width: 7px; height: 7px; border-radius: 50%; background: var(--rail-accent, currentColor); }
+.ch .icon { width: 12px; height: 12px; }
+
+/* ── Tooltip (lives on <body> — see mountScrubber) ────────────────────── */
+.scrub-tip {
+  position: fixed;
+  z-index: 300;
+  display: none;
+  max-width: 250px;
+  padding: 8px 10px;
+  pointer-events: none;
+  font-size: 12px;
+  color: var(--text-primary);
+  border-radius: 9px;
+  background: rgba(14, 16, 22, .96);
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--shadow-card);
+}
+.scrub-tip small { color: var(--text-tertiary); }
+.scrub-tip-ticks { display: flex; gap: 2px; margin: 4px 0; }
+.scrub-tip-ticks i { width: 14px; height: 5px; border-radius: 1px; background: var(--rail-accent, var(--c-grey)); }
+
+@media (max-width: 900px) {
+  .scrub-legend-items { display: none; }
+  #scrub-q { width: 90px; }
+}

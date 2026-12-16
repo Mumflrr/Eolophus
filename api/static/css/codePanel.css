@@ -1,0 +1,119 @@
+/* codePanel.css — the "Output" tabs in the right-hand pane.
+ *
+ * .artifact-block / -head / -body are NOT defined here on purpose:
+ * timeline.css already owns them (the old artifact viewer, the
+ * truncation preview, and this pane's metadata viewer all share that
+ * one definition), and a second copy would just fight it depending on
+ * which stylesheet loads last.
+ */
+
+.code-panel-tabs {
+  display: flex;
+  gap: 4px;
+  overflow-x: auto;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--divider);
+  margin-bottom: 10px;
+}
+.code-tab {
+  flex-shrink: 0;
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  padding: 5px 10px;
+  border-radius: var(--r-control);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+.code-tab:hover { color: var(--text-secondary); background: var(--glass-fill); }
+.code-tab.active {
+  color: var(--c-blue);
+  background: var(--c-blue-dim);
+  border-color: var(--c-blue-border);
+}
+
+.code-panel-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+
+.code-panel-body {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: var(--r-card);
+  background: var(--glass-fill);
+  border: 1px solid var(--glass-border);
+  overflow-x: auto;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-primary);
+}
+
+.code-panel-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 32px 16px;
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+  text-align: center;
+}
+.code-panel-empty .icon { width: 20px; height: 20px; opacity: .6; }
+
+/* ── .artifact-block fallback ─────────────────────────────────────────────
+ * The header comment above says timeline.css owns these, but no uploaded
+ * stylesheet defines them, so the Artifacts list and the truncation preview
+ * rendered as bare browser buttons. Everything is wrapped in :where() so it
+ * has ZERO specificity: if a real definition exists anywhere else, it wins
+ * regardless of load order, and this only fills the gap.
+ */
+:where(.artifact-block) {
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-control);
+  background: var(--glass-fill);
+  overflow: hidden;
+}
+:where(.artifact-block-head) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 14px;
+  border: 0;
+  background: none;
+  text-align: left;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease);
+}
+:where(.artifact-block-head:hover) { background: var(--glass-fill-raised); }
+:where(.artifact-block-head .chev) {
+  width: 14px;
+  height: 14px;
+  color: var(--text-tertiary);
+  transition: transform var(--dur-fast) var(--ease);
+}
+:where(.artifact-block-head[aria-expanded="true"] .chev) { transform: rotate(90deg); }
+:where(.artifact-block-body) {
+  margin: 0;
+  padding: 10px 14px;
+  max-height: 260px;
+  overflow: auto;
+  border-top: 1px solid var(--glass-border);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}

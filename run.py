@@ -1,781 +1,723 @@
-#!/usr/bin/env python3
 """
-run.py — CLI entry point for the LLM orchestration pipeline.
+api/routers/runs.py — run creation, retrieval, listing, deletion, the
+uploaded image, and attachment management.
 
-Usage:
-  python run.py "implement a FastAPI endpoint that..."
-  python run.py --mode long --task-type coding "design a caching layer..."
-  python run.py --image ./mockup.png "implement this UI"
-  python run.py --no-ensemble --mode short "fix the typo in greet()"
-  cat task.txt | python run.py --stdin
-
-Inline prefix syntax (parsed from the task string itself):
-  python run.py "/long design a multi-tenant authentication system"
-  python run.py "/short fix the typo in greet()"
-  python run.py "/long/ideation explore approaches for a real-time collab tool"
-  python run.py "/short/coding write a CSV parser with error handling"
-  python run.py "/ultra/describe explain how the retry ladder works"
-  python run.py "/describe/long explain the caching layer in depth"
-
-Prefix rules — chain any number of tokens from up to three categories,
-in any order, separated by '/', ending in whitespace before the task:
-  mode:        long, short                         (informational only —
-               see --mode's help below; does not select pipeline shape)
-  profile:     auto, short, medium, long, ultra     (selects pipeline
-               shape — this is what --mode used to be conflated with)
-  task_type:   coding, ideation, mixed, describe
-
-  Two tokens from the SAME category in one prefix (e.g. "/long/short") is
-  an error, not last-wins — run.py will refuse to guess which you meant.
-  An unrecognised token immediately after a leading '/' is left alone and
-  treated as ordinary task text (so a task that happens to start with a
-  slash for unrelated reasons isn't mangled) UNLESS it's a near-miss of a
-  known token (e.g. "/lng"), in which case a warning is printed — the
-  prefix is still left as plain text, but you'll know why nothing changed.
-
-  CLI flags take precedence over inline prefix if both are provided.
-
-Retired flags (recognised for backward compatibility, but currently
-inert — see routers.py/runs.py's own comments for why): --no-ensemble,
-/no-ensemble. Using either prints a loud warning rather than silently
-appearing to work.
-
-Environment variables:
-  PIPELINE_DB       Path to SQLite database (default: ~/.pipeline/pipeline.db)
-  LANGFUSE_HOST     Langfuse server URL (default: http://localhost:3000)
-  MODEL_DIR         Directory containing GGUF model files
-  LOG_LEVEL         Logging level: DEBUG/INFO/WARNING/ERROR (default: INFO)
+_run_pipeline_thread is the background worker for a freshly-created run
+(as opposed to a chat follow-up — see routers/chat.py — or a resume —
+see routers/clarify.py, which share the same halt/status machinery from
+api/status.py but re-enter the graph differently).
 """
 
 from __future__ import annotations
 
-import argparse
+from langchain_core.runnables import RunnableConfig
+from pipeline.state import PipelineState
 import json
 import logging
 import os
-import re
-import sys
+import uuid
 from pathlib import Path
-from typing import Optional
-from dotenv import load_dotenv
-load_dotenv()
-from pipeline.graph import get_graph
-from langgraph.types import Command
+from typing import cast, Any, Optional
 
-# ── Terminal tee ──────────────────────────────────────────────────────────────
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
 
-class _TeeLogger:
+from api import state
+from clients.llm import RunCancelled, begin_run, end_run, request_cancel
+from api.attachments import (
+    compose_input_with_attachments,
+    ext_to_mime_map,
+    load_live_attachments,
+    update_attachment_manifest,
+    write_attachments,
+    write_image,
+)
+from api.json_utils import read_json, write_run_json
+from api.paths import RUNS_DIR, active_sentinel_dir, get_run_dir
+from api.schemas import AddAttachmentsIn, ImageIn, RunRequest
+from api.status import extract_reply_text, run_status, status_after_invoke
+
+log = logging.getLogger(__name__)
+
+router = APIRouter()
+
+_ARTIFACT_FILENAMES = [
+    "classification.json", "planspec.json", "draft.json",
+    "appraisal_report.json", "audit.json", "fixed.json", "critique.json",
+    "verdict.json", "final.json", "final_validation.json",
+]
+
+
+def _read_artifacts_from(dir_path: Path, include_run_and_attachments: bool = False) -> dict:
+    """Shared reader for both the top-level run artifacts and each chat
+    turn's artifacts — same filenames, same shape, just a different dir."""
+    fnames = list(_ARTIFACT_FILENAMES)
+    if include_run_and_attachments:
+        fnames = ["run.json"] + fnames + ["attachments.json"]
+    artifacts: dict = {}
+    for fname in fnames:
+        data = read_json(dir_path / fname)
+        if data is not None:
+            artifacts[fname.replace(".json", "")] = data
+    return artifacts
+
+
+def _read_stages_log(dir_path: Path) -> list[dict]:
+    """Shared reader for a directory's stages.log — one JSON object per
+    line, as written by clients/llm.py's _log_stage_entry. Used for both
+    the top-level run_dir (the original run's stages) and each chat turn's
+    own turns/<seq>/ directory (that turn's stages) — same file name, same
+    line format, just a different dir, same as _read_artifacts_from above."""
+    entries: list[dict] = []
+    stages_path = dir_path / "stages.log"
+    if stages_path.exists():
+        for line in stages_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    entries.append(json.loads(line))
+                except Exception:
+                    pass
+    return entries
+
+
+def _read_iteration_snapshots(dir_path: Path) -> dict:
     """
-    Writes to both the original stream and a log file simultaneously.
-    Captures all terminal output into runs/{uuid}/terminal.log
-    without suppressing live output.
+    Read run_dir/iterations/<n>/*.json (or turn_dir/iterations/<n>/*.json
+    for a chat follow-up). Returns {"0": {"fixed": {...}, "verdict": {...}},
+    "1": {...}, ...} — only iterations that actually produced at least one
+    of the loop-writable artifacts (fixed/verdict/draft/critique) appear;
+    a single-pass run with no correction loop has no iterations/ directory
+    at all and this returns {}.
     """
-    def __init__(self, stream, logfile):
-        self._stream  = stream
-        self._logfile = logfile
-
-    def write(self, data):
-        self._stream.write(data)
-        self._logfile.write(data)
-        self._logfile.flush()
-
-    def flush(self):
-        self._stream.flush()
-        self._logfile.flush()
-
-    def isatty(self):
-        return hasattr(self._stream, 'isatty') and self._stream.isatty()
+    iterations: dict = {}
+    iterations_dir = dir_path / "iterations"
+    if not iterations_dir.exists():
+        return iterations
+    for iter_dir in sorted(
+        (p for p in iterations_dir.iterdir() if p.is_dir() and p.name.isdigit()),
+        key=lambda p: int(p.name),
+    ):
+        snap = _read_artifacts_from(iter_dir)
+        if snap:
+            iterations[iter_dir.name] = snap
+    return iterations
 
 
-def _install_terminal_tee(run_dir: str):
-    """Install tee on stdout+stderr → runs/{uuid}/terminal.log."""
-    log_path     = os.path.join(run_dir, "terminal.log")
-    terminal_log = open(log_path, "w", encoding="utf-8", buffering=1)
-    sys.stdout   = _TeeLogger(sys.__stdout__, terminal_log)
-    sys.stderr   = _TeeLogger(sys.__stderr__, terminal_log)
-    return terminal_log
-
-
-def _restore_terminal(terminal_log) -> None:
-    """Restore stdout/stderr to original streams and close the log file."""
-    sys.stdout = sys.__stdout__
-    sys.stderr = sys.__stderr__
-    try:
-        terminal_log.close()
-    except Exception:
-        pass
-
-
-# ── Prefix parser ─────────────────────────────────────────────────────────────
-
-class PrefixError(ValueError):
-    """Raised for an unambiguous inline-prefix mistake — two tokens from
-    the same category (e.g. "/long/short") — never for a merely-unknown
-    token, which is treated as ordinary task text instead (see
-    parse_task_prefix's docstring)."""
-
-
-# Category -> recognised tokens. A token appears in exactly one category;
-# MODES/PROFILES overlap on "long"/"short" by name only — which category
-# a given occurrence belongs to is decided by _CATEGORY_OF below, and a
-# prefix chain may carry at most one mode-category token and one
-# profile-category token (they're independent axes: mode is the
-# informational short/long field on TaskClassification; profile is what
-# actually selects pipeline shape — see classifier.py's profile-resolution
-# comment). DEPRECATED lists directives that still parse (so old scripts
-# don't hard-fail) but do nothing — see this module's docstring.
-_MODES      = {"long", "short"}
-_PROFILES   = {"auto", "short", "medium", "long", "ultra"}
-_TASK_TYPES = {"coding", "ideation", "mixed", "describe"}
-_DEPRECATED = {"no-ensemble"}
-
-# Longest-first so e.g. "no-ensemble" isn't cut short by a shorter
-# accidental prefix match against some future token.
-_ALL_TOKENS = sorted(_MODES | _PROFILES | _TASK_TYPES | _DEPRECATED, key=len, reverse=True)
-_TOKEN_RE   = "|".join(re.escape(t) for t in _ALL_TOKENS)
-
-
-def _levenshtein(a: str, b: str) -> int:
-    """Small bespoke edit distance — used only for the "did you mean"
-    warning below, not worth a dependency for one heuristic check."""
-    if a == b:
-        return 0
-    prev = list(range(len(b) + 1))
-    for i, ca in enumerate(a, 1):
-        cur = [i]
-        for j, cb in enumerate(b, 1):
-            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
-        prev = cur
-    return prev[-1]
-
-
-def _category_of(token: str) -> str:
-    """
-    Which category a recognised token belongs to. "long"/"short" are
-    ambiguous by spelling alone (they're valid MODE and PROFILE tokens);
-    resolved as MODE here because that's this syntax's original meaning
-    and its more common use, and PROFILE has its own unambiguous-only
-    tokens (auto/medium/ultra) for when the caller means profile instead.
-    A caller who needs "/long" to mean profile rather than mode should
-    use --profile long on the command line, which is unambiguous.
-    """
-    if token in _MODES:
-        return "mode"
-    if token in _TASK_TYPES:
-        return "task_type"
-    if token in _PROFILES:  # only auto/medium/ultra reach here — long/short claimed above
-        return "profile"
-    if token in _DEPRECATED:
-        return "deprecated"
-    raise AssertionError(f"unreachable — {token!r} matched _TOKEN_RE but no category")
-
-
-def parse_task_prefix(task: str) -> tuple[str, dict, list[str]]:
-    """
-    Parse an optional chain of mode/profile/task_type/deprecated-flag
-    tokens from the front of the task string.
-
-    Supported formats (case-insensitive, chain any number of tokens from
-    up to three categories, in any order, separated by '/'):
-      /long                        → {"mode": "long"}
-      /ultra                       → {"profile": "ultra"}
-      /describe                    → {"task_type": "describe"}
-      /long/describe               → {"mode": "long", "task_type": "describe"}
-      /ultra/describe              → {"profile": "ultra", "task_type": "describe"}
-      /no-ensemble/long            → {"mode": "long"}  (no-ensemble reported as deprecated, not an override)
-
-    Two tokens from the SAME category (e.g. "/long/short", "/coding/mixed")
-    raise PrefixError — this is unambiguous misuse, not last-wins.
-
-    An unrecognised token right after the leading '/' is NOT an error: it's
-    left as part of the task text (a task that genuinely starts with a
-    slash for unrelated reasons — a file path, a command name — must not
-    be mangled). If that unrecognised token is a close misspelling of a
-    real one (edit distance <= 2, e.g. "/lng"), a warning string is
-    returned (third element) so the caller can print it — the task text
-    is still left untouched either way.
-
-    Returns:
-        (clean_task, overrides, warnings) — overrides has at most one of
-        each "mode"/"profile"/"task_type" key; warnings is a list of
-        human-readable strings (deprecated-flag notices, near-miss
-        typo notices), empty when there's nothing to report.
-    """
-    warnings: list[str] = []
-
-    # Only a leading '/' followed IMMEDIATELY (no space) by token chars is
-    # even candidate syntax — this must stay conservative, since anything
-    # here that isn't part of a genuine directive chain has to fall through
-    # to plain task text unchanged.
-    lead_match = re.match(r"^/([A-Za-z][A-Za-z0-9-]*(?:/[A-Za-z][A-Za-z0-9-]*)*)\s+", task)
-    if not lead_match:
-        return task, {}, warnings
-
-    raw_chain  = lead_match.group(1)
-    raw_tokens = raw_chain.split("/")
-
-    # All-or-nothing: if EVERY token in the chain is recognised, it's a
-    # directive prefix. If even one isn't, the whole thing is almost
-    # certainly not a directive chain at all (a path, a hashtag-style
-    # opener, etc.) — better to leave the full original text alone than
-    # to consume the tokens that happened to match and mangle the rest.
-    lowered = [t.lower() for t in raw_tokens]
-    if not all(re.fullmatch(_TOKEN_RE, t, re.IGNORECASE) for t in lowered):
-        # Near-miss check: only on a SINGLE-token chain immediately
-        # followed by whitespace — a multi-token chain with one bad token
-        # is far more likely coincidental (unrelated task text) than a
-        # typo'd directive, and guessing there risks a false alarm on
-        # ordinary text that happens to contain a slash.
-        if len(lowered) == 1 and 2 <= len(lowered[0]) <= 14:
-            candidate = lowered[0]
-            near = [t for t in _ALL_TOKENS if _levenshtein(candidate, t) <= 2]
-            if near:
-                warnings.append(
-                    f"'/{raw_tokens[0]}' isn't a recognised prefix token "
-                    f"(did you mean '/{near[0]}'?) — left as plain task text."
-                )
-        return task, {}, warnings
-
-    overrides: dict = {}
-    seen_categories: dict[str, str] = {}
-    for original, token in zip(raw_tokens, lowered):
-        category = _category_of(token)
-        if category == "deprecated":
-            warnings.append(
-                f"'/{original}' is recognised but retired — it currently has no "
-                f"effect on the pipeline (see routers.py's ensemble-gating "
-                f"comment). Remove it or open an issue if you need it back."
-            )
-            continue
-        if category in seen_categories:
-            raise PrefixError(
-                f"Prefix has two {category} tokens: '/{seen_categories[category]}' "
-                f"and '/{original}' — only one {category} directive is allowed "
-                f"per task. Pick one."
-            )
-        seen_categories[category] = original
-        overrides[category] = token
-
-    clean_task = task[lead_match.end():]
-    return clean_task, overrides, warnings
-
-
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-def configure_logging(level: str) -> None:
-    logging.basicConfig(
-        level    = getattr(logging, level.upper(), logging.INFO),
-        format   = "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        datefmt  = "%H:%M:%S",
-        handlers = [logging.StreamHandler(sys.stderr)],
-    )
-
-
-def make_run_dir(run_uuid: str) -> tuple[str, object]:
-    """
-    Create run directory, install terminal tee.
-    Returns (run_dir_path, terminal_log_handle).
-    """
-    runs_root = Path(__file__).parent / "runs"
-    runs_root.mkdir(exist_ok=True)
-    run_dir   = runs_root / run_uuid
-    run_dir.mkdir()
-    terminal_log = _install_terminal_tee(str(run_dir))
-    return str(run_dir), terminal_log
-
-
-def write_run_json(
-    run_dir:    str,
-    run_uuid:   str,
-    args,
-    task:       str,
-    overrides:  dict,
-    warnings:   list[str],
-    raw_prefix: Optional[str],
-) -> None:
-    """
-    Write the initial run.json. "Developer mode": records what was asked
-    for (CLI flags, inline prefix, and which one WON when both were given
-    for the same category) as its own explicit block, distinct from what
-    classify_node eventually resolves — see _enrich_run_json_with_resolution
-    below, which appends the resolved side after the pipeline finishes, so
-    a completed run.json shows requested-vs-resolved side by side, the
-    same distinction pipeline/state.py's requested_task_type exists for.
-    """
-    import time
-
-    # CLI flags win over inline prefix per-category, independently — a
-    # task can legitimately set --task-type on the command line while
-    # using the inline prefix only for mode, and each category's winner
-    # should be reported, not just an overall "CLI wins" flag.
-    def resolved(category: str, cli_value):
-        prefix_value = overrides.get(category)
-        if cli_value:
-            return cli_value, ("cli" if not prefix_value else "cli (overrode prefix)")
-        if prefix_value:
-            return prefix_value, "prefix"
-        return None, None
-
-    mode_val,     mode_src     = resolved("mode",      args.mode)
-    profile_val,  profile_src  = resolved("profile",   args.profile)
-    task_type_val, task_type_src = resolved("task_type", args.task_type)
-    no_ensemble = bool(args.no_ensemble or "no-ensemble" in (overrides.get("_deprecated_used") or []))
-
-    run_meta = {
-        "run_uuid":    run_uuid,
-        "requested": {
-            "mode":       {"value": mode_val,      "source": mode_src},
-            "profile":    {"value": profile_val,   "source": profile_src},
-            "task_type":  {"value": task_type_val, "source": task_type_src},
-        },
-        # Flat legacy-shape fields kept alongside "requested" above for
-        # anything reading the old flat keys directly — "auto" fills in
-        # only here, matching the pre-existing on-disk contract.
-        "mode":             mode_val or "auto",
-        "task_type":        task_type_val or "auto",
-        "profile":          profile_val or "auto",
-        "no_ensemble":      no_ensemble,
-        "no_ensemble_note": (
-            "requested but currently has no effect — see routers.py's "
-            "ensemble-gating comment" if no_ensemble else None
-        ),
-        "image":            args.image,
-        "raw_prefix":       raw_prefix,
-        "prefix_overrides": {k: v for k, v in overrides.items() if not k.startswith("_")},
-        "parse_warnings":   warnings,
-        "started_at":       time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "status":           "running",
-        "task_preview":     task[:200],
-    }
-    Path(run_dir, "run.json").write_text(
-        json.dumps(run_meta, indent=2), encoding="utf-8"
-    )
-
-
-def _enrich_run_json_with_resolution(run_dir: str, final_state: dict) -> None:
-    """
-    Append what classify_node actually decided, alongside what was
-    requested (written by write_run_json above) — the same "requested vs.
-    resolved" comparison this whole run.py pass exists to make visible.
-    Best-effort: run.json already has enough for the pipeline to have run
-    correctly without this, so a failure here logs and moves on rather
-    than turning a successful pipeline run into a reported failure.
-    """
-    run_json_path = Path(run_dir) / "run.json"
-    try:
-        data = json.loads(run_json_path.read_text(encoding="utf-8"))
-        classification = final_state.get("classification")
-        classification_dict = None
-        if classification is not None:
-            classification_dict = (
-                classification.model_dump() if hasattr(classification, "model_dump")
-                else dict(classification) if isinstance(classification, dict)
-                else None
-            )
-        data["resolved"] = {
-            "mode":            final_state.get("mode"),
-            "task_type":       final_state.get("task_type"),
-            "profile":         final_state.get("profile"),
-            "classifier_confidence": final_state.get("classifier_confidence"),
-            "classification":  classification_dict,
-        }
-        run_json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    except Exception as e:
-        logging.getLogger(__name__).warning(
-            "Failed to enrich run.json with resolved classification: %s", e
-        )
-
-
-def build_initial_state(
-    run_uuid:  str,
-    run_dir:   str,
-    task:      str,
-    args,
-    overrides: dict,
+def _run_pipeline_thread(
+    run_uuid: str, initial_state: dict, env_overrides: dict,
+    pipeline_name: Optional[str] = None,
 ) -> dict:
     """
-    Pins go through requested_mode/requested_profile/requested_task_type,
-    NOT the raw mode/task_type/profile keys — those three are
-    classify_node's OWN output keys (see its final return dict), so
-    writing a caller pin under the same name would be indistinguishable
-    from classify_node's prior output the moment this state is ever
-    re-invoked on the same thread. run.py currently never does that (each
-    CLI invocation is a fresh thread_id, single classify pass — see
-    main()'s Pause & Resume Loop, which resumes an interrupted node via
-    Command(resume=...), not a fresh classify), so this collision is
-    latent rather than active here today. Routed through the same
-    requested_* fields as api/routers/runs.py's identical fix anyway:
-    matching the one correct pattern everywhere it could apply beats
-    leaving a known bug shape sitting inert until some future feature
-    (e.g. a CLI "amend and re-run" mode) reuses a thread and revives it.
+    Synchronous pipeline runner. Executed in a background thread.
+    env_overrides: dict of env vars to set for the duration of this run.
+    pipeline_name: None runs the built-in pipeline (pipeline.graph.get_graph).
+                   A string runs the named custom pipeline
+                   (pipeline.custom_graph.get_custom_graph) — compiled fresh
+                   from config/pipelines/{pipeline_name}.yaml, recompiled
+                   automatically if that file's mtime changed since the
+                   last run (edits made via the CRUD endpoints take effect
+                   on the NEXT run with no server restart needed).
     """
-    state: dict = {
+    run_dir = Path(initial_state["run_dir"])
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    with state.env_lock:
+        saved = {k: os.environ.get(k) for k in env_overrides}
+        for k, v in env_overrides.items():
+            os.environ[k] = v
+
+    try:
+        begin_run(run_uuid)   # raises RunCancelled if cancelled while still queued
+        from storage.critique_store import update_run_status
+
+        if pipeline_name:
+            from pipeline.custom_graph import get_custom_graph
+            app_graph = get_custom_graph(pipeline_name)
+            callbacks = []
+        else:
+            from pipeline.graph import get_graph
+            app_graph, callbacks = get_graph()
+
+        config: RunnableConfig = {"configurable": {"thread_id": run_uuid}}
+        if callbacks:
+            config["callbacks"] = callbacks
+
+        write_run_json(run_dir, run_uuid, initial_state.get("mode"), "running")
+        final_state = app_graph.invoke(cast(PipelineState, initial_state), config=config)
+
+        # A node that called interrupt() (clarify_node, or the generic
+        # truncation-retry wrapper) makes invoke() return early with an
+        # "__interrupt__" entry instead of running to completion. See
+        # status_after_invoke's docstring for how clarify vs truncation
+        # halts are told apart.
+        status = status_after_invoke(run_uuid, final_state)
+
+        # DELETE /run/{uuid} on an active run sets status="cancelled" and
+        # returns immediately — it can't hard-kill mid-inference (calls are
+        # atomic per stage, see remove_run's docstring). If that happened
+        # while app_graph.invoke() above was still running its current
+        # stage, we'd otherwise unconditionally overwrite "cancelled" back
+        # to "complete"/"unresolvable"/etc. right here — which is exactly
+        # why a second DELETE (meant to hard-delete a cancelled run) could
+        # keep re-cancelling an apparently-active run instead: this thread
+        # kept clobbering the cancelled status after the fact. Check what's
+        # actually on disk right now before writing a terminal status.
+        current = read_json(run_dir / "run.json") or {}
+        if current.get("status") == "cancelled":
+            log.info("Run %s was cancelled mid-flight — discarding pipeline result", run_uuid)
+            return final_state
+
+        write_run_json(
+            run_dir, run_uuid, initial_state.get("mode"), status,
+            profile=final_state.get("profile"),
+        )
+        update_run_status(run_uuid, status)
+
+        if status in ("waiting_for_clarification", "waiting_for_truncation_retry"):
+            from api.status import post_halt_chat_message
+            post_halt_chat_message(run_uuid, run_dir, status)
+        else:
+            # Mirror chat._run_chat_turn_thread: persist the assistant's
+            # reply as a chat turn once the run reaches a terminal state.
+            try:
+                from storage.chat_store import append_message
+                reply_text = extract_reply_text(final_state)
+                append_message(
+                    run_uuid, role="assistant", content=reply_text,
+                    node_id=None, run_iteration=final_state.get("iteration"),
+                )
+            except Exception as e:
+                log.warning("Failed to record initial-run assistant reply for %s: %s", run_uuid, e)
+
+        return final_state
+
+    except RunCancelled:
+        # DELETE /run/{uuid} already wrote status="cancelled" (run.json + DB),
+        # so there is nothing to overwrite — just stop.
+        log.info("Run %s cancelled — worker thread exited early", run_uuid)
+        return {}
+
+    except Exception as exc:
+        log.exception("Pipeline run %s failed with an uncaught exception", run_uuid)
+        write_run_json(
+            run_dir, run_uuid, initial_state.get("mode"), "error",
+            error_detail=f"{type(exc).__name__}: {exc}",
+        )
+        try:
+            from storage.critique_store import update_run_status
+            update_run_status(run_uuid, "error")
+        except Exception:
+            pass
+        raise
+
+    finally:
+        end_run()
+        with state.env_lock:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+
+@router.get("/debug/run/{run_uuid}/exception")
+async def debug_run_exception(run_uuid: str):
+    info = state.active_runs.get(run_uuid)
+    if not info:
+        return {"error": "not in _active_runs (may have been cleaned up)"}
+    fut = info.get("future")
+    if not fut or not fut.done():
+        return {"error": "not done yet"}
+    exc = fut.exception()
+    if exc is None:
+        return {"error": "no exception — finished cleanly"}
+    import traceback
+    return {"exception": "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))}
+
+
+@router.get("/run/{run_uuid}/image")
+async def get_run_image(run_uuid: str):
+    """
+    Serve the run's uploaded image bytes (see write_image / ImageIn).
+    Not served via the /static mount since RUNS_DIR isn't under it —
+    this is a plain FileResponse instead, with the mime type re-derived
+    from the extension write_image chose.
+    """
+    run_dir = get_run_dir(run_uuid)
+    matches = list(run_dir.glob("image.*"))
+    if not matches:
+        raise HTTPException(status_code=404, detail="This run has no image")
+
+    path = matches[0]
+    media_type = ext_to_mime_map().get(path.suffix.lstrip("."), "application/octet-stream")
+    return FileResponse(path, media_type=media_type)
+
+
+@router.post("/run")
+async def start_run(req: RunRequest):
+    """Start a new pipeline run. Returns immediately with run_uuid."""
+    run_uuid = str(uuid.uuid4())
+    run_dir  = get_run_dir(run_uuid)
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    attachment_manifest = write_attachments(run_dir, req.attachments)
+    if attachment_manifest:
+        (run_dir / "attachments.json").write_text(
+            json.dumps(attachment_manifest, indent=2), encoding="utf-8"
+        )
+
+    # Image goes through vision_decode_node instead of the text-attachment
+    # path — see route_after_input in pipeline/graph.py, which enters at
+    # vision_decode whenever raw_image_path is set on state, then falls
+    # through to classify once vision_decode_node has normalised the image
+    # into text. Nothing downstream of that node ever sees the image itself.
+    raw_image_path: Optional[str] = None
+    if req.image:
+        raw_image_path = write_image(run_dir, req.image)
+
+    composed_input = compose_input_with_attachments(
+        req.task, [a.dict() for a in req.attachments]
+    )
+
+    # vision_decode_node (nodes/vision.py) builds its OWN normalised_input
+    # from state["raw_text_input"] and returns that as the final
+    # normalised_input for the rest of the graph — it has no idea
+    # composed_input (task + attachment text) exists. If raw_text_input
+    # stayed as the bare task, attached file content would silently
+    # disappear whenever an image is also present, since vision_decode's
+    # returned normalised_input would overwrite the attachment-aware one
+    # set below. Feed it the composed text instead so attachments survive
+    # the vision_decode -> classify hop the same as they do without an image.
+    text_for_pipeline = composed_input if raw_image_path else req.task
+
+    # Persist the original task as the first chat turn. A chat is 1:1 with
+    # a run (chat_uuid == run_uuid, see api.js), but previously only
+    # follow-up turns (POST /chat) ever called append_message — the run's
+    # own starting task/response never made it into chat_store, so
+    # GET /chat/{run_uuid} came back empty until a user sent a follow-up.
+    # Write the user turn now (task is known immediately); the assistant's
+    # reply is appended once _run_pipeline_thread finishes below.
+    try:
+        from storage.chat_store import append_message
+        append_message(run_uuid, role="user", content=req.task)
+    except Exception as e:
+        log.warning("Failed to record initial chat turn for %s: %s", run_uuid, e)
+
+    initial_state: dict = {
         "run_uuid":          run_uuid,
-        "run_dir":           run_dir,
+        "run_dir":           str(run_dir),
         "iteration":         0,
         "is_sub_spec":       False,
         "decompose":         False,
         "pipeline_complete": False,
         "pipeline_failed":   False,
-        "raw_text_input":    task,
-        "normalised_input":  task,
+        "raw_text_input":    text_for_pipeline,
+        "raw_image_path":    raw_image_path,
+        "normalised_input":  composed_input,
+        "attachments":       [a.dict() for a in req.attachments],
+        "use_search":        req.use_search,
+        "human_in_the_loop": req.human_in_the_loop,
     }
 
-    if args.image:
-        image_path = str(Path(args.image).resolve())
-        if not Path(image_path).exists():
-            print(f"ERROR: Image file not found: {image_path}", file=sys.stderr)
-            sys.exit(1)
-        state["raw_image_path"] = image_path
+    # env_overrides retained as reusable plumbing for any future flag that
+    # genuinely needs a process-wide env var for the duration of a run
+    # (hence the env_lock around concurrent runs stomping on each other) —
+    # but it no longer carries PIPELINE_ULTRA/PIPELINE_FORCE_SHORT/
+    # PIPELINE_NO_ENSEMBLE. Those three are retired: profile selection now
+    # flows through requested_profile in state, read directly by
+    # classify_node/select_profile (see pipeline/routers.py), not through
+    # env vars read by llm.py/routers.py.
+    env_overrides: dict[str, str] = {}
 
-    # Prefix overrides first, CLI flags win if set — independently per
-    # category, so e.g. --task-type alone doesn't also have to repeat
-    # whatever mode the prefix already specified.
-    requested_mode      = args.mode      or overrides.get("mode")
-    requested_profile   = args.profile   or overrides.get("profile")
-    requested_task_type = args.task_type or overrides.get("task_type")
-
-    if requested_mode:
-        state["requested_mode"] = requested_mode
-    if requested_profile and requested_profile != "auto":
-        state["requested_profile"] = requested_profile
-    if requested_task_type:
-        state["requested_task_type"] = requested_task_type
-
-    return state
-
-
-def apply_flag_overrides(args, warnings: list[str]) -> None:
-    """
-    PIPELINE_NO_ENSEMBLE / PIPELINE_FORCE_SHORT / PIPELINE_ULTRA are
-    retired (see routers.py's ensemble-gating comment and runs.py's
-    "no longer carries ..." comment) — nothing reads them anymore.
-    Setting them here used to silently do nothing while looking like it
-    worked. Now: --no-ensemble prints a loud warning instead of setting a
-    dead env var, and --mode/prefix "ultra" is refused outright, because
-    "ultra" was never a valid `mode` value to begin with (TaskClassification.mode
-    is short|long only — ultra is a PROFILE, and --profile ultra /
-    "/ultra" already exists and actually works, via requested_profile).
-    """
-    if args.no_ensemble:
-        warnings.append(
-            "--no-ensemble is recognised but retired — it currently has no "
-            "effect on the pipeline (see routers.py's ensemble-gating "
-            "comment). This run will use the normal ensemble rules."
-        )
-
-    if args.mode == "ultra":
-        print(
-            "ERROR: --mode ultra is not valid — mode is short|long only "
-            "(TaskClassification.mode). Ultra is a PIPELINE PROFILE, not a "
-            "mode: use --profile ultra instead.",
-            file=sys.stderr,
-        )
-        sys.exit(2)
-
-
-def _extract_output(state: dict) -> str:
-    """Extract final output text from pipeline state."""
-
-    # Describe tasks write a final.json with an "answer" key
-    final_path = state.get("final_output_path")
-    if final_path and Path(final_path).exists():
-        raw = Path(final_path).read_text(encoding="utf-8")
-        try:
-            data = json.loads(raw)
-            if "answer" in data:
-                return data["answer"]
-        except Exception:
-            pass
-        return raw
-
-    # Coding tasks: prefer fixed_output, fall back to draft_output
-    fixed = state.get("fixed_output")
-    if fixed and getattr(fixed, "component_drafts", None):
-        parts = []
-        for cd in fixed.component_drafts:
-            parts.append(f"# {cd.component_name}")
-            parts.append(cd.code)
-            parts.append("")
-        return "\n".join(parts)
-
-    draft = state.get("draft_output")
-    if draft and getattr(draft, "component_drafts", None):
-        parts = []
-        for cd in draft.component_drafts:
-            parts.append(f"# {cd.component_name}")
-            parts.append(cd.code)
-            parts.append("")
-        return "\n".join(parts)
-
-    return "[No output produced]"
-
-
-def _update_run_status(run_dir: str, status: str) -> None:
-    import time
-    run_json_path = Path(run_dir) / "run.json"
-    try:
-        data = json.loads(run_json_path.read_text(encoding="utf-8"))
-        data["status"]       = status
-        data["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-        run_json_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    except Exception:
-        pass
-
-
-# ── Main ──────────────────────────────────────────────────────────────────────
-
-def main() -> int:
-    parser = argparse.ArgumentParser(
-        description       = "Local LLM orchestration pipeline",
-        formatter_class   = argparse.RawDescriptionHelpFormatter,
-    )
-    parser.add_argument(
-        "task",
-        nargs   = "?",
-        help    = "Task description. Omit to read from --stdin or interactive prompt.",
-    )
-    parser.add_argument(
-        "--mode",
-        choices = ["short", "long"],
-        default = None,
-        help    = (
-            "Pin the informational mode field (TaskClassification.mode). "
-            "Does NOT select pipeline shape on its own — use --profile for "
-            "that. 'ultra' is not a valid mode; use --profile ultra."
-        ),
-    )
-    parser.add_argument(
-        "--profile",
-        choices = ["auto", "short", "medium", "long", "ultra"],
-        default = None,
-        help    = (
-            "Pin the pipeline profile (node set / model tier / iteration "
-            "budget — see config/routing.yaml's pipeline_profiles). This is "
-            "what actually selects pipeline shape. 'ultra' = overnight "
-            "deep-thinking via each stage's escalation-ladder final model "
-            "(see config/models.yaml's escalation_ladders); requires those "
-            "models to be downloaded and, for 27b_ultra specifically, an "
-            "MTP-capable GGUF + llama.cpp built from PR #22673."
-        ),
-    )
-    parser.add_argument(
-        "--task-type",
-        choices = ["coding", "ideation", "mixed", "describe"],
-        default = None,
-        dest    = "task_type",
-        help    = "Force task type (default: auto-classified). Use 'describe' for analysis/explanation tasks.",
-    )
-    parser.add_argument(
-        "--image",
-        default = None,
-        help    = "Path to input image for vision decode",
-    )
-    parser.add_argument(
-        "--no-ensemble",
-        action  = "store_true",
-        default = False,
-        dest    = "no_ensemble",
-        help    = "Skip critique ensemble (faster, less thorough)",
-    )
-    parser.add_argument(
-        "--stdin",
-        action  = "store_true",
-        default = False,
-        help    = "Read task from stdin",
-    )
-    parser.add_argument(
-        "--output",
-        default = None,
-        help    = "Write final output to this file (default: print to stdout)",
-    )
-    parser.add_argument(
-        "--log-level",
-        default = os.environ.get("LOG_LEVEL", "INFO"),
-        dest    = "log_level",
-        choices = ["DEBUG", "INFO", "WARNING", "ERROR"],
-    )
-
-    args = parser.parse_args()
-
-    # ── 1. SETUP RUN DIR & TEE LOGGER ─────────────────────────────────────────
-    # Do this before configuring logging so the logging module binds
-    # to the _TeeLogger instead of the raw sys.stderr.
-    import uuid
-    run_uuid = str(uuid.uuid4())
-    run_dir, terminal_log = make_run_dir(run_uuid)
-
-    # ── 2. CONFIGURE LOGGING ──────────────────────────────────────────────────
-    configure_logging(args.log_level)
-    log = logging.getLogger(__name__)
-
-    # ── 3. Get task text ──────────────────────────────────────────────────────
-    if args.stdin:
-        task = sys.stdin.read().strip()
-    elif args.task:
-        task = args.task.strip()
+    if req.pipeline:
+        # Custom pipeline: requested_profile/task_type are concepts
+        # belonging to the BUILT-IN pipeline's routers (route_after_classify,
+        # route_after_bugfix, etc.) — a custom pipeline has none of those
+        # routers, so applying these overrides would be silently meaningless
+        # at best. Validate the pipeline exists now (fail fast, not after
+        # the background thread starts) rather than discovering a typo'd
+        # name only once the thread's exception handler fires.
+        from pipeline.custom_graph import PIPELINES_DIR
+        pipeline_path = PIPELINES_DIR / f"{req.pipeline}.yaml"
+        if not pipeline_path.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"No custom pipeline named '{req.pipeline}'. "
+                       f"List available pipelines at GET /pipelines.",
+            )
     else:
-        print("Enter task (Ctrl+D when done):", file=sys.stderr)
-        task = sys.stdin.read().strip()
+        if req.requested_profile and req.requested_profile != "auto":
+            initial_state["requested_profile"] = req.requested_profile
+        if req.task_type:
+            # requested_task_type, NOT "task_type" — classify_node returns
+            # "task_type" as ITS OWN output on every call, so writing the
+            # caller's pin under that same key would be indistinguishable
+            # from classify_node's prior output the moment this thread is
+            # ever re-invoked (chat replan). See pipeline/state.py's
+            # requested_task_type docstring.
+            initial_state["requested_task_type"] = req.task_type
 
-    if not task:
-        print("ERROR: No task provided.", file=sys.stderr)
-        return 1
+    # Write initial run.json immediately so the UI can poll it. profile
+    # isn't known yet (classify_node hasn't run) — only mode was ever
+    # meaningful this early, and mode itself isn't set until classify_node
+    # returns it either; this call just seeds run_uuid/status.
+    write_run_json(run_dir, run_uuid, None, "running")
 
-    # ── 4. Parse inline prefix ────────────────────────────────────────────────
-    raw_task_before_prefix = task
+    # Register in DB
     try:
-        task, prefix_overrides, prefix_warnings = parse_task_prefix(task)
-    except PrefixError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        return 1
-
-    if not task:
-        print("ERROR: Task is empty after stripping prefix.", file=sys.stderr)
-        return 1
-
-    raw_prefix = raw_task_before_prefix[:len(raw_task_before_prefix) - len(task)].strip() or None
-
-    if prefix_overrides:
-        log.info("Prefix overrides: %s", prefix_overrides)
-    for w in prefix_warnings:
-        log.warning(w)
-        print(f"WARNING: {w}", file=sys.stderr)
-
-    # ── 5. Initialise ─────────────────────────────────────────────────────────
-    from storage.db import initialise as db_init
-    db_init()
-
-    flag_warnings: list[str] = []
-    apply_flag_overrides(args, flag_warnings)
-    for w in flag_warnings:
-        log.warning(w)
-        print(f"WARNING: {w}", file=sys.stderr)
-
-    # Now that we have the final task and args, write the run json
-    write_run_json(
-        run_dir, run_uuid, args, task, prefix_overrides,
-        prefix_warnings + flag_warnings, raw_prefix,
-    )
-
-    log.info("Run %s started", run_uuid)
-    log.info("Run directory: %s", run_dir)
-    log.info("Task: %s", task[:120] + ("..." if len(task) > 120 else ""))
-
-    # ── 6. Build initial state ────────────────────────────────────────────────
-    initial_state = build_initial_state(run_uuid, run_dir, task, args, prefix_overrides)
-
-    # ── 7. Run pipeline ───────────────────────────────────────────────────────
-    app, callbacks = get_graph()
-
-    failed = False
-    try:
-        # NEW: Checkpointers require a 'thread_id' in the configurable block
-        # to know exactly where to save and resume the memory state.
-        config = {
-            "configurable": {"thread_id": run_uuid}, 
-            "run_name": run_uuid
-        }
-        if callbacks:
-            config["callbacks"] = callbacks
-        
-        # Start the initial run
-        final_state = app.invoke(initial_state, config=config)
-
-        # NEW: The Pause & Resume Loop
-        while True:
-            # Check the current status of the graph
-            state_snapshot = app.get_state(config)
-            
-            # If there are no pending tasks (next == []), the graph is completely finished
-            if not state_snapshot.next:
-                final_state = state_snapshot.values
-                break
-
-            # If it's paused, check if it was our gatekeeper's interrupt()
-            pending_tasks = state_snapshot.tasks
-            if pending_tasks and pending_tasks[0].interrupts:
-                # Extract the question we yielded from gatekeeper.py
-                question = pending_tasks[0].interrupts[0].value
-                print(f"\n[PIPELINE PAUSED] {question}", file=sys.stderr)
-                
-                # Prompt you in the terminal
-                user_response = input("> ")
-                
-                # Resume the graph, passing your answer directly back into gatekeeper.py
-                final_state = app.invoke(Command(resume=user_response), config=config)
-            else:
-                # Graph stopped for some other reason (e.g., hit max recursion limit)
-                final_state = state_snapshot.values
-                break
-
-        failed   = final_state.get("pipeline_failed", False)
-        complete = final_state.get("pipeline_complete", False)
-
-        # Developer-mode visibility: what classify_node actually decided,
-        # next to what was requested (written by write_run_json earlier).
-        # Best-effort — see this function's own docstring.
-        _enrich_run_json_with_resolution(run_dir, final_state)
-
-        if failed:
-            log.warning("Pipeline completed with UNRESOLVABLE status")
-            reason = final_state.get("failure_reason", "unknown")
-
-            # Confidence clarification — surface the question clearly
-            if reason and "?" in reason:
-                print(f"\n[CLARIFICATION NEEDED] {reason}", file=sys.stderr)
-            else:
-                print(f"\n[PIPELINE FAILED] {reason}", file=sys.stderr)
-            _update_run_status(run_dir, "unresolvable")
-        else:
-            log.info("Pipeline completed successfully")
-            _update_run_status(run_dir, "complete")
-
-        # ── Output result ──────────────────────────────────────────────────
-        output = _extract_output(final_state)
-
-        if args.output:
-            Path(args.output).write_text(output, encoding="utf-8")
-            print(f"Output written to: {args.output}", file=sys.stderr)
-        else:
-            print(output)
-
-    except KeyboardInterrupt:
-        log.warning("Pipeline interrupted by user")
-        _update_run_status(run_dir, "interrupted")
-        failed = True
+        from storage.critique_store import write_run
+        write_run(
+            run_uuid    = run_uuid,
+            # Placeholder, same as before: real mode isn't known until
+            # classify_node returns it. NOTE: storage/critique_store.py
+            # wasn't available to confirm whether this DB column should
+            # be renamed/extended for requested_profile — left as mode
+            # only, unchanged in shape, to avoid guessing at its schema.
+            mode        = req.pipeline or "auto",
+            task_type   = req.task_type or "auto",
+            complexity  = "auto",
+            is_sub_spec = False,
+        )
     except Exception as e:
-        log.error("Pipeline failed with unhandled exception: %s", e, exc_info=True)
-        _update_run_status(run_dir, "error")
-        failed = True
-    finally:
-        print(f"\nRun ID: {run_uuid}", file=sys.stderr)
-        print(f"Run dir: {run_dir}", file=sys.stderr)
+        log.warning("Failed to write run to DB: %s", e)
 
-        # Flush telemetry before exiting
-        try:
-            from langfuse import Langfuse
-            langfuse_client = Langfuse()
-            langfuse_client.flush()
-            log.debug("Langfuse telemetry flushed successfully.")
-        except ImportError:
-            pass
-        except Exception as e:
-            log.warning("Failed to flush Langfuse telemetry: %s", e)
+    future = state.executor.submit(
+        _run_pipeline_thread, run_uuid, initial_state, env_overrides, req.pipeline
+    )
+    # env_overrides is stored here so a later POST /clarify on this run can
+    # re-apply whatever env vars this run started with when it resumes —
+    # see clarify.clarify_run. Previously this dict never made it into
+    # _active_runs, so clarify_run's lookup always saw {}.
+    state.active_runs[run_uuid] = {
+        "future":        future,
+        "run_dir":       str(run_dir),
+        "env_overrides": env_overrides,
+    }
 
-        # Stop model servers before restoring terminal so final log lines
-        # are captured in terminal.log
+    return {
+        "run_uuid": run_uuid,
+        "status":   "running",
+        "run_dir":  str(run_dir),
+        "pipeline": req.pipeline or "built-in",
+    }
+
+
+@router.get("/runs")
+async def list_runs(limit: int = 50):
+    """List recent pipeline runs from the database."""
+    from api.db_helpers import get_runs_from_db
+
+    db_runs = get_runs_from_db(limit)
+    # Enrich with live status derived from disk, not just the DB row.
+    # Previously this only ran for uid in state.active_runs — which is
+    # populated in memory and is EMPTY right after a server restart, even
+    # though the run's actual state (running/halted/cancelled/etc.) still
+    # lives on disk via run.json and the sentinel files. A row whose
+    # background thread died with the old process kept showing whatever
+    # status was last written before the restart (often "running"),
+    # forever, since nothing here ever re-checked it. run_status() is a
+    # handful of small file reads per run; recomputing it for every listed
+    # row (not just in-memory-active ones) keeps the list honest across
+    # restarts at negligible cost for the list sizes this endpoint serves.
+    for r in db_runs:
+        uid = r.get("run_uuid")
+        if uid:
+            r["status"] = run_status(uid)
+    return db_runs
+
+
+@router.get("/run/{run_uuid}")
+async def get_run(run_uuid: str):
+    """Full run detail: artifacts, stages log, current status, each chat
+    turn's own artifact snapshot, each correction-loop iteration's own
+    snapshot of fixed/verdict/draft/critique, and each chat turn's own
+    stage/node activity (turn_stages)."""
+    run_dir = get_run_dir(run_uuid)
+    if not run_dir.exists():
+        raise HTTPException(status_code=404, detail="Run not found")
+
+    artifacts = _read_artifacts_from(run_dir, include_run_and_attachments=True)
+
+    # {iteration: {fixed: {...}, verdict: {...}, ...}} for the TOP-LEVEL
+    # run (i.e. the original, non-chat run's own correction loop, or a
+    # chat follow-up's loop if it wrote straight into run_dir — which it
+    # doesn't; see turn_iterations below for that case). artifacts still
+    # shows only the LATEST iteration's fixed/verdict/etc, unchanged, so
+    # existing consumers of artifacts.fixed/.verdict keep working exactly
+    # as before — this is purely additive.
+    iterations = _read_iteration_snapshots(run_dir)
+
+    # Per-turn artifacts: {seq: {classification: {...}, draft: {...}, ...}}.
+    # Every chat turn writes into its own run_dir/turns/<seq>/ instead of
+    # overwriting the top-level files above, so this is what lets the UI
+    # show e.g. "classify.json for message 3" distinctly from message 1's
+    # classify.json. Each turn can ALSO have its own correction loop, so
+    # turn_iterations mirrors the top-level iterations map but scoped per
+    # turn seq: {seq: {iteration: {...}}}.
+    #
+    # turn_stages mirrors the same pattern for stages.log: every node call
+    # during a chat turn appends to Path(state["run_dir"])/"stages.log" (see
+    # clients/llm.py's _log_stage_entry), and state["run_dir"] IS the turn
+    # directory for a chat follow-up (paths.py's get_chat_turn_dir docstring)
+    # — so each turn's node activity lands in run_dir/turns/<seq>/stages.log,
+    # never the top-level one. Previously nothing read that file at all, so
+    # a chat follow-up's node/stage progress was silently absent from this
+    # endpoint entirely — only the ORIGINAL run's stages (the top-level
+    # stages list below) were ever returned.
+    chat_artifacts: dict = {}
+    turn_iterations: dict = {}
+    turn_stages: dict = {}
+    turns_dir = run_dir / "turns"
+    if turns_dir.exists():
+        for seq_dir in sorted(turns_dir.iterdir(), key=lambda p: (len(p.name), p.name)):
+            if not seq_dir.is_dir():
+                continue
+            turn_artifacts = _read_artifacts_from(seq_dir)
+            if turn_artifacts:
+                chat_artifacts[seq_dir.name] = turn_artifacts
+            turn_iters = _read_iteration_snapshots(seq_dir)
+            if turn_iters:
+                turn_iterations[seq_dir.name] = turn_iters
+            turn_stage_entries = _read_stages_log(seq_dir)
+            if turn_stage_entries:
+                turn_stages[seq_dir.name] = turn_stage_entries
+
+    stages = _read_stages_log(run_dir)
+
+    # clarification.json / truncated.json are written by whichever
+    # directory the graph is CURRENTLY executing under — the top-level
+    # run_dir for the original run, or run_dir/turns/<latest_seq>/ once a
+    # chat follow-up is in flight (see active_sentinel_dir's docstring for
+    # why this can't just be run_dir unconditionally: clarify_node and the
+    # truncation-retry wrapper both write via Path(state["run_dir"]),
+    # which IS the turn dir for a chat follow-up).
+    active_dir    = active_sentinel_dir(run_uuid)
+    clarification = read_json(active_dir / "clarification.json")
+    truncation    = read_json(active_dir / "truncated.json")
+
+    # Surface the uploaded image (if any) as a relative path the frontend
+    # can build a static URL from — same pattern as attachments.json's
+    # "path" field. Doesn't try every extension exhaustively via glob
+    # since write_image only ever writes exactly one image.* file per run.
+    image_path = None
+    matches = list(run_dir.glob("image.*"))
+    if matches:
+        image_path = str(matches[0].relative_to(run_dir))
+
+    return {
+        "run_uuid":        run_uuid,
+        "status":          run_status(run_uuid),
+        "artifacts":       artifacts,
+        "iterations":      iterations,
+        "chat_artifacts":  chat_artifacts,
+        "turn_iterations": turn_iterations,
+        "turn_stages":     turn_stages,
+        "image_path":      image_path,
+        "stages":          stages,
+        "clarification":   clarification,
+        "truncation":      truncation,
+    }
+
+
+@router.post("/run/{run_uuid}/attachments")
+async def add_attachments(run_uuid: str, req: AddAttachmentsIn):
+    """
+    Add one or more new text/code attachments to an already-started run,
+    for use from an ongoing chat (runDetail.js) rather than only at
+    creation time (runs.js's POST /run).
+
+    Reuses write_attachments for on-disk persistence (same de-dupe-by-
+    basename behavior as the initial run), then merges the new entries
+    into the existing attachments.json instead of overwriting it, so
+    attachments added at run-start and mid-chat live in one manifest.
+    Newly-added files are picked up on the *next* turn via
+    load_live_attachments — same mechanism as everything else in that
+    manifest, so no separate wiring is needed for them to reach the model.
+
+    Allowed even while the run is mid-turn: this only writes to disk and
+    appends to the manifest, it doesn't touch _active_runs or submit
+    anything to the executor, so there's no race with an in-flight turn
+    the way there is for POST /chat.
+    """
+    run_dir = get_run_dir(run_uuid)
+    if not run_dir.exists():
+        raise HTTPException(status_code=404, detail="Run not found")
+    if not req.attachments:
+        raise HTTPException(status_code=400, detail="No attachments provided")
+
+    new_entries = write_attachments(run_dir, req.attachments)
+
+    manifest_path = run_dir / "attachments.json"
+    manifest = read_json(manifest_path)
+    if not isinstance(manifest, list):
+        manifest = []
+    manifest.extend(new_entries)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+    return {"status": "added", "attachments": new_entries}
+
+
+@router.delete("/run/{run_uuid}/attachments/{filename}")
+async def exclude_attachment(run_uuid: str, filename: str):
+    """
+    Exclude an attachment from future turns without deleting it. Once
+    excluded, load_live_attachments skips it, so it stops being folded
+    into normalised_input (and stops costing tokens) on the run's current
+    turn and every turn after — but the file and its manifest entry are
+    kept, so it still shows up in the run's artifacts view and can be
+    brought back with POST .../attachments/{filename}/include.
+    """
+    run_dir = get_run_dir(run_uuid)
+    if not run_dir.exists():
+        raise HTTPException(status_code=404, detail="Run not found")
+    entry = update_attachment_manifest(run_dir, filename, excluded=True)
+    return {"status": "excluded", "attachment": entry}
+
+
+@router.post("/run/{run_uuid}/attachments/{filename}/include")
+async def include_attachment(run_uuid: str, filename: str):
+    """Re-include a previously excluded attachment — the inverse of
+    DELETE .../attachments/{filename}. No re-upload needed; the file was
+    never removed from disk, only skipped when folding input."""
+    run_dir = get_run_dir(run_uuid)
+    if not run_dir.exists():
+        raise HTTPException(status_code=404, detail="Run not found")
+    entry = update_attachment_manifest(run_dir, filename, excluded=False)
+    return {"status": "included", "attachment": entry}
+
+
+@router.delete("/run/{run_uuid}")
+async def remove_run(run_uuid: str):
+    """
+    Remove a run — behavior depends on its current state:
+
+      - Still running / waiting for clarification -> CANCEL. The
+        background thread finishes its current model call and exits
+        (hard mid-inference kill isn't supported — pipeline calls are
+        atomic per stage). Status becomes 'cancelled'; the run directory
+        and DB row are kept so the user can still see what happened.
+
+      - Already finished (complete/unresolvable/error/cancelled) ->
+        DELETE. Removes the run directory from disk and its row from
+        the runs table. This is permanent.
+
+      - Directory already missing (e.g. manually cleaned up, or a run
+        from before a prior bug) -> treated as already-gone, not an
+        error. A 'remove' action on something that's already removed
+        should succeed quietly, not 500.
+    """
+    run_dir = get_run_dir(run_uuid)
+    status  = run_status(run_uuid)
+
+    if status in ("not_found", "unknown") and not run_dir.exists():
+        # Nothing to cancel, nothing to delete — but also nothing in the
+        # DB necessarily either. Best-effort DB cleanup, then report success.
         try:
-            from clients.model_manager import stop_all
-            stop_all()
+            from storage.db import get_conn
+            conn = get_conn()
+            conn.execute("DELETE FROM runs WHERE run_uuid = ?", (run_uuid,))
+            conn.commit()
+            conn.close()
         except Exception:
             pass
+        return {"status": "already_removed", "run_uuid": run_uuid}
 
-        # Restore stdout/stderr last — after all logging is done
-        _restore_terminal(terminal_log)
+    if status in state.ACTIVE_STATUSES:
+        request_cancel(run_uuid)   # actually tell the worker thread to stop
+        run_dir.mkdir(parents=True, exist_ok=True)   # in case it's mid-creation
+        write_run_json(run_dir, run_uuid, None, "cancelled")
+        try:
+            from storage.critique_store import update_run_status
+            update_run_status(run_uuid, "cancelled")
+        except Exception:
+            pass
+        # Do NOT pop _active_runs here. The background thread's future is
+        # the only way a later DELETE can tell whether it's actually safe
+        # to rmtree the run directory yet — popping it here (the old
+        # behaviour) meant a second DELETE had no way to know the thread
+        # was still running its current stage, and would rmtree straight
+        # out from under it, or the thread's own status write (see the
+        # cancellation-race guard in _run_pipeline_thread) would silently
+        # clobber "cancelled" back to a terminal status. Cleanup happens
+        # in the hard-delete branch below once the future is actually done.
+        #
+        # Clear every halt sentinel under this run — top-level AND every
+        # turns/<n>/ dir, not just active_sentinel_dir()'s current pick.
+        # run_status() checks clarification.json/truncated.json BEFORE it
+        # ever reads run.json's status (see status.py), so leaving one in
+        # place after writing "cancelled" here means the very next
+        # run_status() call — including the one at the top of a follow-up
+        # DELETE — still reports "waiting_for_clarification" or
+        # "waiting_for_truncation_retry" and lands right back in this same
+        # branch. That made a halted run permanently undeletable through
+        # the API: cancel writes "cancelled", the sentinel silently
+        # outranks it forever, and the hard-delete branch below never
+        # becomes reachable — the only way out was deleting the sentinel
+        # file by hand. A cancelled run will never be resumed, so nuking
+        # every sentinel here (not just the currently-active one) is safe.
+        for sentinel_name in ("clarification.json", "truncated.json"):
+            for sentinel_path in run_dir.rglob(sentinel_name):
+                try:
+                    sentinel_path.unlink()
+                except OSError:
+                    pass
+        return {"status": "cancelled", "run_uuid": run_uuid}
 
-    return 1 if failed else 0
+    # Finished (complete / unresolvable / error / cancelled) -> hard delete.
+    #
+    # Cancelled runs are deleted immediately, without waiting on the
+    # background thread's future. Previously this branch blocked on
+    # fut.done() and 409'd otherwise ("try deleting again in a moment") —
+    # reasonable in theory (avoid rmtree-ing out from under a thread still
+    # mid-write), but in practice this could 409 indefinitely: a cancelled
+    # run's thread is usually just sitting inside one long, uninterruptible
+    # LLM call (calls are atomic per stage — see this endpoint's docstring),
+    # and that call can legitimately run for the model's full HTTP timeout
+    # (routing.yaml http.timeout_seconds, commonly a couple hours) before
+    # the future ever becomes done. There was no retry loop on the frontend
+    # either, so a user who clicked delete once during that window was left
+    # with a run stuck as "cancelled" and permanently undeletable.
+    #
+    # This is safe to do immediately because "cancelled" is written to
+    # run.json synchronously, right above, BEFORE this function returns —
+    # so by the time a second DELETE call can even land status is already
+    # authoritative on disk. The only remaining risk is the stuck thread
+    # eventually waking up and writing INTO a directory we just removed.
+    # _run_pipeline_thread and chat._run_chat_turn_thread already guard
+    # against resurrecting a stale status (they check run.json for
+    # "cancelled" before writing a terminal status) — but that guard reads
+    # run.json, which requires the directory to still exist.
+    # write_run_json's underlying path.write_text would otherwise recreate
+    # run_dir with a single orphaned run.json in it. See write_run_json's
+    # own guard (skips the write entirely if run_dir no longer exists) for
+    # the other half of this fix — both sides are needed together.
+    #
+    # complete/unresolvable/error runs still check fut.done() below, since
+    # those DON'T get this synchronous status write — a genuinely-still-
+    # running thread reaching a terminal status races with this delete for
+    # real in that case.
+    info = state.active_runs.get(run_uuid)
+    if status != "cancelled" and info:
+        fut = info.get("future")
+        if fut and not fut.done():
+            raise HTTPException(
+                status_code=409,
+                detail="This run's current stage is still finishing up — try deleting again in a moment.",
+            )
+    import shutil
+    try:
+        shutil.rmtree(run_dir)
+    except FileNotFoundError:
+        pass
+    try:
+        from storage.db import get_conn
+        conn = get_conn()
+        conn.execute("DELETE FROM runs WHERE run_uuid = ?", (run_uuid,))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        log.warning("Failed to delete run row for %s: %s", run_uuid, e)
 
-
-if __name__ == "__main__":
-    sys.exit(main())
+    state.active_runs.pop(run_uuid, None)
+    return {"status": "deleted", "run_uuid": run_uuid}

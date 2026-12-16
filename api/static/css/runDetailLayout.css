@@ -1,0 +1,132 @@
+/* runDetailLayout.css — page layout for the run-detail view: header,
+ * banners, scrubber, and the 3-pane workspace (nodes | chat | output).
+ *
+ * The workspace fills the viewport below the app shell so each pane can
+ * scroll independently. If your shell chrome (topbar + main padding)
+ * isn't ~96px tall in total, tune ONE variable instead of the rules:
+ *
+ *     .run-detail { --run-detail-offset: 120px; }
+ */
+
+.run-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: calc(100vh - var(--run-detail-offset, 96px));
+  height: calc(100dvh - var(--run-detail-offset, 96px));
+  min-height: 520px;
+}
+
+.run-detail-head {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.run-detail-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.run-detail-body > #clarify-mount,
+.run-detail-body > #truncate-mount,
+.run-detail-body > #scrubber-mount { flex: none; }
+/* An empty flex child still contributes a `gap` — hide the idle banners
+ * so they don't leave 12px of dead space each. */
+#clarify-mount:empty,
+#truncate-mount:empty { display: none; }
+
+/* ── Panes: same glass recipe as .card in components.css ─────────────── */
+#scrubber-mount,
+#node-rail-mount,
+#chat-mount,
+#code-mount {
+  background: var(--glass-fill);
+  backdrop-filter: blur(var(--glass-blur));
+  -webkit-backdrop-filter: blur(var(--glass-blur));
+  border: 1px solid var(--glass-border);
+  border-radius: var(--r-card);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
+}
+/* scrubber.css gives each of its rows a bottom hairline; the card's own
+ * border already closes the last one. */
+#scrubber-mount > :last-child { border-bottom: 0; }
+
+.run-detail-grid {
+  --rw: 270px;   /* node rail width; .rail-collapsed shrinks it to a strip of dots */
+  --cw: 360px;   /* output pane width */
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  grid-template-columns: var(--rw) minmax(0, 1fr) var(--cw);
+  gap: 12px;
+  transition: grid-template-columns var(--dur-med) var(--ease);
+}
+.run-detail-grid.rail-collapsed { --rw: 56px; }
+
+#node-rail-mount {
+  overflow-y: auto;
+  padding: 12px;
+}
+
+#chat-mount {
+  display: flex;
+  flex-direction: column;
+}
+#chat-messages-mount {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+#chat-composer-mount {
+  flex: none;
+  border-top: 1px solid var(--divider);
+  padding: 10px 14px;
+}
+/* chat-drawer.css only applies `white-space: normal` to markdown under a
+ * `.chat-drawer` ancestor. This column isn't a drawer, so restate it —
+ * without it the template whitespace around message content renders as
+ * visible blank space inside assistant bubbles. */
+#chat-messages-mount .chat-markdown { white-space: normal; }
+
+#code-mount {
+  overflow-y: auto;
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+.code-panel-section { flex: none; }
+.code-panel-section-head {
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .05em;
+  color: var(--text-tertiary);
+  margin-bottom: 8px;
+}
+#artifacts-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+#artifacts-section .artifact-block + .artifact-block { margin-top: 0; }
+
+@media (max-width: 900px) {
+  .run-detail { height: auto; min-height: 0; }
+  .run-detail-grid { display: flex; flex-direction: column; }
+  #node-rail-mount { max-height: 220px; }
+  #chat-mount { min-height: 420px; }
+  #chat-messages-mount { max-height: 60vh; }
+  #code-mount { max-height: 380px; }
+}

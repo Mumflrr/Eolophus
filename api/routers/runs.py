@@ -62,6 +62,25 @@ def _read_artifacts_from(dir_path: Path, include_run_and_attachments: bool = Fal
     return artifacts
 
 
+def _read_stages_log(dir_path: Path) -> list[dict]:
+    """Shared reader for a directory's stages.log — one JSON object per
+    line, as written by clients/llm.py's _log_stage_entry. Used for both
+    the top-level run_dir (the original run's stages) and each chat turn's
+    own turns/<seq>/ directory (that turn's stages) — same file name, same
+    line format, just a different dir, same as _read_artifacts_from above."""
+    entries: list[dict] = []
+    stages_path = dir_path / "stages.log"
+    if stages_path.exists():
+        for line in stages_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line:
+                try:
+                    entries.append(json.loads(line))
+                except Exception:
+                    pass
+    return entries
+
+
 def _read_iteration_snapshots(dir_path: Path) -> dict:
     """
     Read run_dir/iterations/<n>/*.json (or turn_dir/iterations/<n>/*.json
@@ -411,8 +430,9 @@ async def list_runs(limit: int = 50):
 @router.get("/run/{run_uuid}")
 async def get_run(run_uuid: str):
     """Full run detail: artifacts, stages log, current status, each chat
-    turn's own artifact snapshot, and each correction-loop iteration's own
-    snapshot of fixed/verdict/draft/critique."""
+    turn's own artifact snapshot, each correction-loop iteration's own
+    snapshot of fixed/verdict/draft/critique, and each chat turn's own
+    stage/node activity (turn_stages)."""
     run_dir = get_run_dir(run_uuid)
     if not run_dir.exists():
         raise HTTPException(status_code=404, detail="Run not found")
@@ -435,8 +455,19 @@ async def get_run(run_uuid: str):
     # classify.json. Each turn can ALSO have its own correction loop, so
     # turn_iterations mirrors the top-level iterations map but scoped per
     # turn seq: {seq: {iteration: {...}}}.
+    #
+    # turn_stages mirrors the same pattern for stages.log: every node call
+    # during a chat turn appends to Path(state["run_dir"])/"stages.log" (see
+    # clients/llm.py's _log_stage_entry), and state["run_dir"] IS the turn
+    # directory for a chat follow-up (paths.py's get_chat_turn_dir docstring)
+    # — so each turn's node activity lands in run_dir/turns/<seq>/stages.log,
+    # never the top-level one. Previously nothing read that file at all, so
+    # a chat follow-up's node/stage progress was silently absent from this
+    # endpoint entirely — only the ORIGINAL run's stages (the top-level
+    # stages list below) were ever returned.
     chat_artifacts: dict = {}
     turn_iterations: dict = {}
+    turn_stages: dict = {}
     turns_dir = run_dir / "turns"
     if turns_dir.exists():
         for seq_dir in sorted(turns_dir.iterdir(), key=lambda p: (len(p.name), p.name)):
@@ -448,17 +479,11 @@ async def get_run(run_uuid: str):
             turn_iters = _read_iteration_snapshots(seq_dir)
             if turn_iters:
                 turn_iterations[seq_dir.name] = turn_iters
+            turn_stage_entries = _read_stages_log(seq_dir)
+            if turn_stage_entries:
+                turn_stages[seq_dir.name] = turn_stage_entries
 
-    stages: list[dict] = []
-    stages_path = run_dir / "stages.log"
-    if stages_path.exists():
-        for line in stages_path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                try:
-                    stages.append(json.loads(line))
-                except Exception:
-                    pass
+    stages = _read_stages_log(run_dir)
 
     # clarification.json / truncated.json are written by whichever
     # directory the graph is CURRENTLY executing under — the top-level
@@ -487,6 +512,7 @@ async def get_run(run_uuid: str):
         "iterations":      iterations,
         "chat_artifacts":  chat_artifacts,
         "turn_iterations": turn_iterations,
+        "turn_stages":     turn_stages,
         "image_path":      image_path,
         "stages":          stages,
         "clarification":   clarification,

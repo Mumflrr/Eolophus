@@ -219,14 +219,13 @@ pipeline_profiles:
 
   short:
     description: >
-      Minimal node set — draft → guard → bugfix → validate. No ideation,
+      Minimal node set — draft → guard → validate. No ideation,
       no ensemble, no sub-spec decompose. Matches the pre-profile
       draft_short path. Starting models stay whatever models.yaml's
       roles: map already says (9b/deepcoder) — this profile only trims
       the node set, it doesn't override models.
     node_set:
       - draft_short
-      - bugfix
       - validate
     role_overrides: {}     # none — use models.yaml roles: as-is
     # Per-profile correction-loop cap; overrides correction_loop.max_iterations

@@ -40,6 +40,13 @@ const PATHS = {
   file: '<path d="M14 2H6a2 2 0 00-2 2v16a2 2 0 002 2h12a2 2 0 002-2V8z"/><path d="M14 2v6h6"/>',
   chevronUp: '<path d="M18 15l-6-6-6 6"/>',
   send: '<path d="M22 2L11 13"/><path d="M22 2l-7 20-4-9-9-4 20-7z"/>',
+  // Added for the escalation banner in nodeRail.js (stageNode's old
+  // `icon('arrowUp') || '↑'` never actually fell back to '↑' — icon()
+  // always returns a truthy SVG string via its `info`-icon fallback for
+  // an unknown key, so this key's absence was silently rendering the
+  // wrong icon rather than the intended up-arrow). Mirrors arrowLeft's
+  // geometry, rotated 90°.
+  arrowUp: '<path d="M12 19V5M5 12l7-7 7 7"/>',
 };
 
 // Base geometry every icon is authored against — kept out of the raw

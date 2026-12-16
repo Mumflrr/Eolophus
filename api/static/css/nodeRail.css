@@ -1,0 +1,338 @@
+/* nodeRail.css — the left "Nodes" rail (nodeRail.js).
+ *
+ * Ported from the design mock's .nds/.nd/.dots/.dt rules, but keyed to the
+ * class names nodeRail.js actually emits (.rail-*) and to tokens.css
+ * instead of the mock's own --ok/--retry/... palette.
+ *
+ * Accent model: every element that can carry `accent-{green|blue|orange|
+ * red|purple}` (node card, dot, badge, banner) resolves it to four vars
+ * once, below, and everything else just reads them:
+ *     --acc          the main color
+ *     --acc2         the second stop for the gradient hairline / glow
+ *     --acc-dim      translucent fill
+ *     --acc-border   translucent stroke
+ * Accent names come from stageStatus.js's primaryAccent() — the same
+ * function scrubber.js uses, so the two can't disagree.
+ */
+
+:is(.rail-node, .rail-dot, .rail-badge, .rail-banner).accent-green  { --acc: var(--c-green);  --acc2: #22d3ee; --acc-dim: var(--c-green-dim);  --acc-border: var(--c-green-border); }
+:is(.rail-node, .rail-dot, .rail-badge, .rail-banner).accent-blue   { --acc: var(--c-blue);   --acc2: #818cf8; --acc-dim: var(--c-blue-dim);   --acc-border: var(--c-blue-border); }
+:is(.rail-node, .rail-dot, .rail-badge, .rail-banner).accent-orange { --acc: var(--c-orange); --acc2: #facc15; --acc-dim: var(--c-orange-dim); --acc-border: var(--c-orange-border); }
+:is(.rail-node, .rail-dot, .rail-badge, .rail-banner).accent-red    { --acc: var(--c-red);    --acc2: #fb923c; --acc-dim: var(--c-red-dim);    --acc-border: var(--c-red-border); }
+:is(.rail-node, .rail-dot, .rail-badge, .rail-banner).accent-purple { --acc: var(--c-purple); --acc2: #f472b6; --acc-dim: var(--c-purple-dim); --acc-border: var(--c-purple-border); }
+
+/* ── Header (rendered by runDetail.js, above the nodes) ──────────────── */
+.rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: -2px 0 12px;
+}
+.rail-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .06em;
+  color: var(--text-tertiary);
+}
+.rail-title em {
+  font-style: normal;
+  text-transform: none;
+  letter-spacing: 0;
+  font-weight: 400;
+}
+.rail-toggle {
+  flex-shrink: 0;
+  width: 24px;
+  height: 24px;
+  font-size: 16px;
+  line-height: 1;
+  padding-bottom: 2px;
+}
+#node-rail-mount.collapsed { padding: 10px 0; }
+#node-rail-mount.collapsed .rail-head { justify-content: center; margin-bottom: 8px; }
+#node-rail-mount.collapsed .rail-title { display: none; }
+
+/* ── Totals card ─────────────────────────────────────────────────────── */
+.rail-totals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-bottom: 14px;
+  padding: 8px 10px;
+  border-radius: var(--r-control);
+  background: var(--glass-fill);
+  border: 1px solid var(--glass-border);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+
+/* ── Expanded rail ───────────────────────────────────────────────────── */
+/* .rail-track = the gutter (28px) that holds the dots + the connector line. */
+.rail-track {
+  --rail-surface: #0e1016;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-left: 28px;
+}
+.rail-track::before {
+  content: "";
+  position: absolute;
+  left: 11px;
+  top: 20px;
+  bottom: 20px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--divider);
+}
+
+.rail-node {
+  --bo: 55%;
+  --rail-border: linear-gradient(135deg,
+      color-mix(in srgb, var(--acc) var(--bo), transparent),
+      color-mix(in srgb, var(--acc2) calc(var(--bo) * .3), transparent) 55%,
+      color-mix(in srgb, var(--acc2) calc(var(--bo) * .8), transparent));
+  position: relative;
+  display: flex;
+  min-width: 0;
+  padding: 9px 11px 9px 14px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  cursor: pointer;
+  /* padding-box layer = opaque card face; border-box layer shows only in the
+     1px border area, which is what draws the gradient hairline. */
+  background:
+    linear-gradient(var(--rail-surface), var(--rail-surface)) padding-box,
+    var(--rail-border) border-box;
+  transition: box-shadow var(--dur-fast) var(--ease);
+}
+.rail-node:hover {
+  box-shadow: 0 0 14px -7px color-mix(in srgb, var(--acc) 55%, transparent);
+}
+.rail-node.selected {
+  --bo: 85%;
+  background:
+    linear-gradient(135deg, color-mix(in srgb, var(--acc) 11%, var(--rail-surface)), var(--rail-surface) 62%) padding-box,
+    var(--rail-border) border-box;
+  box-shadow:
+    0 0 14px -8px color-mix(in srgb, var(--acc) 60%, transparent),
+    0 0 1px color-mix(in srgb, var(--acc2) 40%, transparent);
+}
+.rail-node:focus-visible { border-radius: 12px; }
+
+/* The dot sits in the gutter, centered on the connector line. It carries the
+   stage icon (nodeRail.js's STAGE_ICON), so it's a 22px badge, not the mock's
+   bare 11px circle. */
+.rail-node-dot {
+  position: absolute;
+  left: -28px;
+  top: 6px;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  color: var(--acc);
+  background: color-mix(in srgb, var(--acc) 14%, #090a0f);
+  border: 1px solid color-mix(in srgb, var(--acc) 55%, transparent);
+  box-shadow: 0 0 8px -2px color-mix(in srgb, var(--acc) 45%, transparent);
+}
+.rail-node-dot .icon { width: 12px; height: 12px; }
+.rail-node.selected .rail-node-dot {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 22%, transparent),
+              0 0 10px 0 color-mix(in srgb, var(--acc) 50%, transparent);
+}
+
+.rail-node-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.rail-node-head {
+  display: flex;
+  flex-wrap: wrap;             /* long stage name + long model: model drops to its own line instead of truncating */
+  align-items: baseline;
+  gap: 0 8px;
+  min-width: 0;
+}
+.rail-node-name {
+  flex: none;
+  font-family: var(--font-display);
+  font-weight: 600;
+  font-size: 13px;
+}
+.rail-node-model {
+  margin-left: auto;
+  max-width: 100%;             /* only ellipsize a model name longer than the whole card */
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+
+.rail-node-badges { display: flex; flex-wrap: wrap; gap: 5px; }
+.rail-badge {
+  font-size: 10px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: .04em;
+  padding: 1px 7px;
+  border-radius: var(--r-pill);
+  color: var(--acc);
+  background: var(--acc-dim);
+  border: 1px solid var(--acc-border);
+}
+
+.rail-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  margin-bottom: 2px;
+  padding: 3px 8px;
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+  color: var(--acc);
+  background: var(--acc-dim);
+  border: 1px solid var(--acc-border);
+  border-radius: 6px;
+}
+.rail-banner .icon { width: 12px; height: 12px; margin-top: 1px; }
+
+.rail-node-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 12px;
+  margin-top: 4px;
+  padding-top: 7px;
+  border-top: 1px solid color-mix(in srgb, var(--acc) 18%, var(--divider));
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-tertiary);
+}
+.rail-meta strong { color: var(--text-secondary); font-weight: 500; }
+
+.rail-think { display: inline-flex; align-items: center; gap: 6px; }
+.rail-think-track {
+  display: block;
+  width: 44px;
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.rail-think-fill {
+  display: block;
+  height: 100%;
+  border-radius: 2px;
+  background: linear-gradient(90deg, var(--c-purple), var(--c-blue));
+  box-shadow: 0 0 8px color-mix(in srgb, var(--c-blue) 45%, transparent);
+}
+
+/* ── Marker node (stage:"clarification_resumed") — no card, just a line ── */
+.rail-node--marker {
+  align-items: center;
+  padding: 3px 0 3px 14px;
+  border-color: transparent;
+  background: none;
+  cursor: default;
+}
+.rail-node--marker:hover { box-shadow: none; }
+.rail-node--marker .rail-node-dot {
+  left: -22px;
+  top: 50%;
+  width: 10px;
+  height: 10px;
+  transform: translateY(-50%);
+  background: linear-gradient(135deg, var(--acc), var(--acc2));
+  border: 0;
+}
+.rail-node-marker-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--acc);
+}
+.rail-node-marker-text .icon { width: 12px; height: 12px; }
+
+/* ── "Running next stage…" ───────────────────────────────────────────── */
+.rail-node--pulse { cursor: default; }
+.rail-node--pulse:hover { box-shadow: none; }
+.rail-node-dot--pulse { animation: rail-pulse 1.4s ease-in-out infinite; }
+.rail-node-dot--pulse .icon { animation: rail-spin 1.6s linear infinite; }
+@keyframes rail-pulse {
+  0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--acc) 38%, transparent); }
+  50%      { box-shadow: 0 0 0 6px transparent; }
+}
+@keyframes rail-spin { to { transform: rotate(360deg); } }
+
+/* ── Collapsed rail: one dot per stage ───────────────────────────────── */
+.rail-dots {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  padding: 6px 0;
+}
+.rail-dots::before {
+  content: "";
+  position: absolute;
+  top: 14px;
+  bottom: 14px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--divider);
+}
+.rail-dot {
+  position: relative;
+  flex: none;
+  width: 14px;
+  height: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+  background: linear-gradient(135deg, var(--acc), var(--acc2));
+  box-shadow: 0 0 6px color-mix(in srgb, var(--acc) 45%, transparent);
+}
+.rail-dot.selected {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--acc) 30%, transparent),
+              0 0 9px 1px color-mix(in srgb, var(--acc) 50%, transparent);
+}
+.rail-dot--pulse { cursor: default; animation: rail-pulse 1.4s ease-in-out infinite; }
+
+/* ── Empty ───────────────────────────────────────────────────────────── */
+.rail-empty {
+  padding: 32px 12px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-tertiary);
+}
+.rail-empty--collapsed { padding: 0; height: 1px; }
+
+@media (prefers-reduced-motion: reduce) {
+  .rail-node-dot--pulse, .rail-node-dot--pulse .icon, .rail-dot--pulse { animation: none; }
+}
+
+@media (max-width: 900px) {
+  .rail-dots { flex-direction: row; flex-wrap: wrap; justify-content: flex-start; gap: 12px; padding: 4px 12px; }
+  .rail-dots::before { display: none; }
+  #node-rail-mount.collapsed .rail-head { justify-content: flex-end; }
+}
