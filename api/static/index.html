@@ -8,11 +8,12 @@
 <meta name="theme-color" content="#000000">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%234d9fff'/%3E%3Cstop offset='1' stop-color='%23b57bff'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='9' fill='url(%23g)'/%3E%3Ctext x='16' y='23' font-family='Arial,sans-serif' font-weight='700' font-size='18' fill='%2305070d' text-anchor='middle'%3EE%3C/text%3E%3C/svg%3E">
 
-<!-- Type: Space Grotesk (display) + IBM Plex Sans (body) + IBM Plex Mono (data).
+<!-- Type: Space Grotesk (utility-view display) + IBM Plex Sans (body) + IBM Plex Mono (data)
+     + Zen Maru Gothic (rounded display face for the Kissaten Café shell).
      Falls back cleanly to system fonts if offline — this is a local-first tool. -->
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&family=Zen+Maru+Gothic:wght@500;700&display=swap" rel="stylesheet">
 
 <link rel="stylesheet" href="/static/css/tokens.css">
 <link rel="stylesheet" href="/static/css/base.css">
@@ -24,10 +25,69 @@
 <link rel="stylesheet" href="/static/css/scrubber.css">
 <link rel="stylesheet" href="/static/css/codePanel.css">
 <link rel="stylesheet" href="/static/css/nodeRail.css">
+<link rel="stylesheet" href="/static/css/cafe.css">
 </head>
-<body>
+<body class="is-cafe">
   <div id="gradient-wash"></div>
-  <div id="app"></div>
+
+  <!-- Option A shell. #cafe-shell and #utility-shell are siblings: exactly one is visible.
+       cafeEngine mounts once into #cafe-canvas-host and is never torn down on navigation. -->
+  <div id="app" class="kissaten-app">
+    <section id="cafe-shell" class="cafe-shell" aria-label="Kissaten Café">
+      <div class="cafe-stage">
+        <header class="cafe-topbar">
+          <div class="cafe-brand">
+            <span class="cafe-brand-name">Kissaten</span>
+            <button type="button" class="cafe-model-chip" id="cafe-model-chip" title="Open the Models tab">No model loaded</button>
+          </div>
+          <div class="cafe-controls" role="group" aria-label="Café controls">
+            <button type="button" class="cafe-chip" id="ctl-glow" aria-pressed="true">Glow</button>
+            <button type="button" class="cafe-chip" id="ctl-links" aria-pressed="false">Chat Links</button>
+            <button type="button" class="cafe-chip" id="ctl-ssaa" aria-pressed="true">2× SSAA</button>
+            <button type="button" class="cafe-chip" id="ctl-season" aria-pressed="false" title="Switch season">Season: Momiji</button>
+            <button type="button" class="cafe-chip" id="ctl-pause" aria-pressed="false">Pause</button>
+          </div>
+          <nav class="cafe-dock" aria-label="Utility views">
+            <a class="cafe-dock-link" href="#/pipelines">Pipeline Editor</a>
+            <a class="cafe-dock-link" href="#/lessons">Lessons</a>
+            <a class="cafe-dock-link" id="dock-inspector" href="#/runs">Run Inspector</a>
+          </nav>
+          <div id="health-mount-top" class="cafe-health"></div>
+        </header>
+
+        <div class="cafe-canvas-wrap">
+          <div id="cafe-canvas-host" class="cafe-canvas-host"></div>
+        </div>
+
+        <footer class="cafe-statusbar" aria-live="polite">
+          <span id="cafe-status" class="cafe-status-text">Starting the café…</span>
+          <span id="cafe-hover" class="cafe-hover-text"></span>
+        </footer>
+      </div>
+
+      <aside id="cafe-panel" class="cafe-panel" aria-label="Café side panel">
+        <div class="cafe-tabs" role="tablist" aria-label="Side panel">
+          <button type="button" role="tab" id="tab-chat" aria-controls="panel-chat" aria-selected="true" data-tab="chat">Chat</button>
+          <button type="button" role="tab" id="tab-previous" aria-controls="panel-previous" aria-selected="false" data-tab="previous" tabindex="-1">Previous</button>
+          <button type="button" role="tab" id="tab-models" aria-controls="panel-models" aria-selected="false" data-tab="models" tabindex="-1">Models</button>
+          <button type="button" role="tab" id="tab-settings" aria-controls="panel-settings" aria-selected="false" data-tab="settings" tabindex="-1">Settings</button>
+        </div>
+        <div class="cafe-tabpanel" id="panel-chat" role="tabpanel" aria-labelledby="tab-chat"></div>
+        <div class="cafe-tabpanel" id="panel-previous" role="tabpanel" aria-labelledby="tab-previous" hidden></div>
+        <div class="cafe-tabpanel" id="panel-models" role="tabpanel" aria-labelledby="tab-models" hidden></div>
+        <div class="cafe-tabpanel" id="panel-settings" role="tabpanel" aria-labelledby="tab-settings" hidden></div>
+      </aside>
+    </section>
+
+    <!-- Preserved utility routes (pipelines, lessons, inspector, legacy runs/models/settings). -->
+    <section id="utility-shell" class="utility-shell" hidden>
+      <header class="utility-bar">
+        <a class="utility-back" href="#/cafe">← Back to Kissaten Café</a>
+        <h1 class="utility-title" id="utility-title"></h1>
+      </header>
+      <main id="utility-view-root" class="utility-view-root"></main>
+    </section>
+  </div>
   <div id="toast-root" aria-live="polite"></div>
 
   <script type="module" src="/static/js/app.js"></script>

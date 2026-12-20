@@ -33,8 +33,15 @@ from api.attachments import (
     write_image,
 )
 from api.json_utils import read_json, write_run_json
+from api.linked_artifacts import (
+    is_valid_run_id,
+    load_linked_artifacts,
+    mirror_links_into_run_json,
+    parent_run_uuid_from_refs,
+    preview_linked_artifacts,
+)
 from api.paths import RUNS_DIR, active_sentinel_dir, get_run_dir
-from api.schemas import AddAttachmentsIn, ImageIn, RunRequest
+from api.schemas import AddAttachmentsIn, BranchRunRequest, ImageIn, RunRequest
 from api.status import extract_reply_text, run_status, status_after_invoke
 
 log = logging.getLogger(__name__)
@@ -254,12 +261,87 @@ async def get_run_image(run_uuid: str):
     return FileResponse(path, media_type=media_type)
 
 
+def _require_existing_run(run_uuid: str, what: str) -> None:
+    """404 unless run_uuid is a well-formed id whose run directory exists
+    (the same existence test GET /run uses)."""
+    if not is_valid_run_id(run_uuid) or not get_run_dir(run_uuid).exists():
+        raise HTTPException(status_code=404, detail=f"{what} '{run_uuid}' not found")
+
+
 @router.post("/run")
 async def start_run(req: RunRequest):
-    """Start a new pipeline run. Returns immediately with run_uuid."""
+    """Start a new pipeline run. Returns immediately with run_uuid.
+
+    Optional chat linking (artifacts only — see api/linked_artifacts.py):
+      linked_run_uuids      -> manual links to other runs
+      branch_from_run_uuid  -> this run is a branch of that run
+      branch_from_turn_seq  -> snapshot that turn of the parent (None = latest)
+    Linked runs contribute their run artifacts and non-excluded attachments
+    to this run's input. Their chat history is never copied or read.
+    """
     run_uuid = str(uuid.uuid4())
+
+    # ── Validate everything that can 4xx BEFORE touching the disk, so a
+    # rejected request never leaves an orphaned run directory behind.
+    branch_uuid = (req.branch_from_run_uuid or "").strip() or None
+    if req.branch_from_turn_seq is not None:
+        if req.branch_from_turn_seq < 1:
+            raise HTTPException(status_code=400, detail="branch_from_turn_seq must be >= 1")
+        if branch_uuid is None:
+            raise HTTPException(
+                status_code=400,
+                detail="branch_from_turn_seq requires branch_from_run_uuid",
+            )
+
+    manual_uuids: list[str] = []
+    for raw in req.linked_run_uuids:
+        u = (raw or "").strip()
+        # A manual link to the branch parent would load the same artifacts
+        # twice; the branch link already covers it.
+        if u and u != branch_uuid and u not in manual_uuids:
+            manual_uuids.append(u)
+
+    for u in ([branch_uuid] if branch_uuid else []) + manual_uuids:
+        if u == run_uuid:
+            raise HTTPException(status_code=400, detail="A run cannot be linked to itself")
+        _require_existing_run(u, "Linked run")
+
+    if req.pipeline:
+        # Custom pipeline: requested_profile/task_type are concepts
+        # belonging to the BUILT-IN pipeline's routers (route_after_classify,
+        # route_after_bugfix, etc.) — a custom pipeline has none of those
+        # routers, so applying these overrides would be silently meaningless
+        # at best. Validate the pipeline exists now (fail fast, not after
+        # the background thread starts) rather than discovering a typo'd
+        # name only once the thread's exception handler fires.
+        from pipeline.custom_graph import PIPELINES_DIR
+        pipeline_path = PIPELINES_DIR / f"{req.pipeline}.yaml"
+        if not pipeline_path.exists():
+            raise HTTPException(
+                status_code=404,
+                detail=f"No custom pipeline named '{req.pipeline}'. "
+                       f"List available pipelines at GET /pipelines.",
+            )
+
     run_dir  = get_run_dir(run_uuid)
     run_dir.mkdir(parents=True, exist_ok=True)
+
+    # Persist links now so the artifact block below is built from exactly
+    # what a later GET /runs will report.
+    linked_runs: list[dict] = []
+    if branch_uuid or manual_uuids:
+        try:
+            from storage.chat_store import add_chat_link, get_chat_links
+            if branch_uuid:
+                add_chat_link(run_uuid, branch_uuid, req.branch_from_turn_seq, "branch")
+            for u in manual_uuids:
+                add_chat_link(run_uuid, u, None, "manual")
+            linked_runs = get_chat_links(run_uuid)
+        except Exception:
+            import shutil
+            log.exception("Failed to persist chat links for new run %s", run_uuid)
+            shutil.rmtree(run_dir, ignore_errors=True)
+            raise HTTPException(status_code=500, detail="Failed to persist chat links")
 
     attachment_manifest = write_attachments(run_dir, req.attachments)
     if attachment_manifest:
@@ -279,6 +361,18 @@ async def start_run(req: RunRequest):
     composed_input = compose_input_with_attachments(
         req.task, [a.dict() for a in req.attachments]
     )
+
+    # Artifacts (+ non-excluded attachments) of linked runs, appended the
+    # same way attachments are. Read from disk only — chat history of the
+    # linked runs is deliberately unreachable from load_linked_artifacts.
+    if linked_runs:
+        try:
+            linked_block = load_linked_artifacts(linked_runs, RUNS_DIR)
+        except Exception as e:
+            log.warning("Linked-artifact load failed for %s: %s", run_uuid, e)
+            linked_block = ""
+        if linked_block:
+            composed_input = f"{composed_input}\n\n{linked_block}"
 
     # vision_decode_node (nodes/vision.py) builds its OWN normalised_input
     # from state["raw_text_input"] and returns that as the final
@@ -330,23 +424,10 @@ async def start_run(req: RunRequest):
     # env vars read by llm.py/routers.py.
     env_overrides: dict[str, str] = {}
 
-    if req.pipeline:
-        # Custom pipeline: requested_profile/task_type are concepts
-        # belonging to the BUILT-IN pipeline's routers (route_after_classify,
-        # route_after_bugfix, etc.) — a custom pipeline has none of those
-        # routers, so applying these overrides would be silently meaningless
-        # at best. Validate the pipeline exists now (fail fast, not after
-        # the background thread starts) rather than discovering a typo'd
-        # name only once the thread's exception handler fires.
-        from pipeline.custom_graph import PIPELINES_DIR
-        pipeline_path = PIPELINES_DIR / f"{req.pipeline}.yaml"
-        if not pipeline_path.exists():
-            raise HTTPException(
-                status_code=404,
-                detail=f"No custom pipeline named '{req.pipeline}'. "
-                       f"List available pipelines at GET /pipelines.",
-            )
-    else:
+    if not req.pipeline:
+        # (Custom-pipeline existence is validated at the top of this
+        # function. requested_profile/task_type only apply to the built-in
+        # pipeline — see the comment there.)
         if req.requested_profile and req.requested_profile != "auto":
             initial_state["requested_profile"] = req.requested_profile
         if req.task_type:
@@ -363,6 +444,10 @@ async def start_run(req: RunRequest):
     # meaningful this early, and mode itself isn't set until classify_node
     # returns it either; this call just seeds run_uuid/status.
     write_run_json(run_dir, run_uuid, None, "running")
+    # Mirror BEFORE the worker is submitted: once the thread runs it owns
+    # run.json's writes. The chat_links table stays authoritative.
+    if linked_runs:
+        mirror_links_into_run_json(run_dir, linked_runs)
 
     # Register in DB
     try:
@@ -396,10 +481,51 @@ async def start_run(req: RunRequest):
     }
 
     return {
-        "run_uuid": run_uuid,
-        "status":   "running",
-        "run_dir":  str(run_dir),
-        "pipeline": req.pipeline or "built-in",
+        "run_uuid":        run_uuid,
+        "status":          "running",
+        "run_dir":         str(run_dir),
+        "pipeline":        req.pipeline or "built-in",
+        "linked_runs":     linked_runs,
+        "parent_run_uuid": parent_run_uuid_from_refs(linked_runs),
+    }
+
+
+@router.post("/run/{run_uuid}/branch", status_code=201)
+async def branch_run(run_uuid: str, body: BranchRunRequest):
+    """
+    Start a NEW run branched from an existing one. The branch gets its own
+    run_uuid and its own, empty chat history (only `prompt` becomes its
+    first user message). It shares the source's ARTIFACTS via a 'branch'
+    link: turn_seq None = the source's latest artifacts, an integer >= 1 =
+    that turn's snapshot. No chat_store rows are copied.
+
+    pipeline None inherits the source run's pipeline (run.json "pipeline"),
+    exactly as POST /chat does for follow-up turns.
+    """
+    _require_existing_run(run_uuid, "Source run")
+    if body.turn_seq is not None and body.turn_seq < 1:
+        raise HTTPException(status_code=400, detail="turn_seq must be >= 1")
+    if not body.prompt.strip():
+        raise HTTPException(status_code=400, detail="prompt cannot be empty")
+
+    pipeline = body.pipeline
+    if pipeline is None:
+        source_json = read_json(get_run_dir(run_uuid) / "run.json") or {}
+        pipeline = source_json.get("pipeline") or None
+
+    created = await start_run(RunRequest(
+        task                 = body.prompt,
+        pipeline             = pipeline,
+        branch_from_run_uuid = run_uuid,
+        branch_from_turn_seq = body.turn_seq,
+        linked_run_uuids     = list(body.linked_run_uuids),
+    ))
+    return {
+        "run_uuid":        created["run_uuid"],
+        "parent_run_uuid": run_uuid,
+        "parent_turn_seq": body.turn_seq,
+        "linked_runs":     created["linked_runs"],
+        "status":          created["status"],
     }
 
 
@@ -424,6 +550,21 @@ async def list_runs(limit: int = 50):
         uid = r.get("run_uuid")
         if uid:
             r["status"] = run_status(uid)
+
+    # Chat links, fetched for the whole page in one batched query (no N+1).
+    # linked_runs is ALWAYS a list, never missing/None — cafeEngine.setChats
+    # iterates it unconditionally.
+    uids = [r["run_uuid"] for r in db_runs if r.get("run_uuid")]
+    try:
+        from storage.chat_store import get_links_for_runs
+        links_by_run = get_links_for_runs(uids)
+    except Exception as e:
+        log.warning("Could not load chat links for run list: %s", e)
+        links_by_run = {}
+    for r in db_runs:
+        refs = links_by_run.get(r.get("run_uuid"), [])
+        r["linked_runs"]     = refs
+        r["parent_run_uuid"] = parent_run_uuid_from_refs(refs)
     return db_runs
 
 
@@ -505,9 +646,23 @@ async def get_run(run_uuid: str):
     if matches:
         image_path = str(matches[0].relative_to(run_dir))
 
+    try:
+        from storage.chat_store import get_chat_links
+        linked_runs = get_chat_links(run_uuid)
+    except Exception as e:
+        log.warning("Could not load chat links for %s: %s", run_uuid, e)
+        linked_runs = []
+    try:
+        linked_artifact_preview = preview_linked_artifacts(linked_runs, RUNS_DIR)
+    except Exception:
+        linked_artifact_preview = []
+
     return {
         "run_uuid":        run_uuid,
         "status":          run_status(run_uuid),
+        "linked_runs":     linked_runs,
+        "parent_run_uuid": parent_run_uuid_from_refs(linked_runs),
+        "linked_artifact_preview": linked_artifact_preview,
         "artifacts":       artifacts,
         "iterations":      iterations,
         "chat_artifacts":  chat_artifacts,

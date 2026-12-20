@@ -66,7 +66,30 @@ async function request(path, options = {}) {
 const j = (body) => JSON.stringify(body);
 
 // ── Runs ──────────────────────────────────────────────────────────────
+// startRun passes `payload` through untouched, so the optional chat-linking
+// fields (shared context §3.2) ride along when present and are simply absent
+// otherwise (JSON.stringify drops undefined):
+//   linked_run_uuids?: string[], branch_from_run_uuid?: string|null,
+//   branch_from_turn_seq?: number|null
+// The response additionally carries linked_runs[] and parent_run_uuid.
 export const startRun = (payload) => request('/run', { method: 'POST', body: j(payload) });
+
+// ── Linking & branching (artifacts only — never chat history) ─────────
+// Branch a run into a NEW chat that shares artifacts but starts with an
+// empty transcript. turn_seq: null = latest artifacts, n>=1 = snapshot of
+// turns/<n>/ (1 = the original run's output).
+export const branchRun = (runUuid, { prompt, turn_seq = null, pipeline = null, linked_run_uuids = [] } = {}) =>
+  request(`/run/${runUuid}/branch`, {
+    method: 'POST',
+    body: j({ prompt, turn_seq, pipeline, linked_run_uuids }),
+  });
+export const addChatLink = (runUuid, { target_run_uuid, turn_seq = null, link_type = 'manual' } = {}) =>
+  request(`/chat/${runUuid}/links`, {
+    method: 'POST',
+    body: j({ target_run_uuid, turn_seq, link_type }),
+  });
+export const removeChatLink = (runUuid, targetUuid) =>
+  request(`/chat/${runUuid}/links/${encodeURIComponent(targetUuid)}`, { method: 'DELETE' });
 export const listRuns = (limit = 50) => request(`/runs?limit=${limit}`);
 export const getRun = (runUuid) => request(`/run/${runUuid}`);
 export const clarifyRun = (runUuid, answer) =>
@@ -87,6 +110,61 @@ export const retryTruncated = (runUuid, outputCap) =>
 export const cancelRun = (runUuid) => request(`/run/${runUuid}`, { method: 'DELETE' });
 export const streamUrl = (runUuid) => `${getApiBase()}/stream/${runUuid}`;
 export const runImageUrl = (runUuid) => `${getApiBase()}/run/${runUuid}/image`;
+
+// ── Cancellable SSE subscription ──────────────────────────────────────
+// Opens ONE EventSource for a run and returns unsubscribe(). unsubscribe()
+// closes the EventSource synchronously, and once closed (by the caller, a
+// terminal event, or a transport error) nothing further is delivered, so a
+// route or chat switch can never leak a stream or deliver a stale event.
+//
+// handlers:
+//   onEvent(parsed, raw)  parsed = JSON object or null (non-JSON line)
+//   onOpen() / onError(err) / onClose()
+//
+// Terminal events (type complete|clarification|truncated|error, whether sent
+// as a default message or a named SSE event) are delivered, then the stream
+// is closed — the browser's automatic reconnect would make stream.py replay
+// the whole log. After an answer/retry the caller subscribes again.
+const STREAM_TERMINAL_TYPES = ['complete', 'clarification', 'truncated', 'error'];
+
+export function subscribeRunStream(runUuid, handlers = {}) {
+  const ES = globalThis.EventSource;
+  if (typeof ES !== 'function') {
+    handlers.onError?.(new ApiError('EventSource is not available in this browser.', 0));
+    return () => {};
+  }
+  const es = new ES(streamUrl(runUuid));
+  let closed = false;
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try { es.close(); } catch { /* already closed */ }
+    handlers.onClose?.();
+  };
+
+  const dispatch = (raw, namedType = null) => {
+    if (closed) return;
+    let parsed = null;
+    try { parsed = JSON.parse(raw); } catch { /* plain-text line */ }
+    if (namedType && (!parsed || typeof parsed !== 'object')) parsed = { type: namedType };
+    else if (namedType && !parsed.type) parsed = { ...parsed, type: namedType };
+    handlers.onEvent?.(parsed, raw);
+    const type = parsed && typeof parsed.type === 'string' ? parsed.type.toLowerCase() : null;
+    if (type && STREAM_TERMINAL_TYPES.includes(type)) close();
+  };
+
+  es.onopen = () => { if (!closed) handlers.onOpen?.(); };
+  es.onmessage = (e) => dispatch(e.data);
+  STREAM_TERMINAL_TYPES.forEach((t) => es.addEventListener(t, (e) => dispatch(e.data, t)));
+  es.onerror = () => {
+    if (closed) return;
+    handlers.onError?.(new ApiError('Lost connection to the run stream.', 0));
+    close();
+  };
+
+  return close;
+}
 // Excludes an attachment from future turns (kept on disk, still visible in
 // artifacts) so it stops costing context tokens once it's no longer needed.
 export const excludeAttachment = (runUuid, filename) =>

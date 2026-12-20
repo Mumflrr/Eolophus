@@ -33,8 +33,13 @@ from api import state
 from clients.llm import RunCancelled, begin_run, clear_cancel, end_run
 from api.attachments import compose_input_with_attachments, load_live_attachments
 from api.json_utils import read_json, write_run_json
-from api.paths import get_chat_turn_dir, get_run_dir
-from api.schemas import ChatMessageIn
+from api.linked_artifacts import (
+    is_valid_run_id,
+    load_linked_artifacts,
+    mirror_links_into_run_json,
+)
+from api.paths import RUNS_DIR, get_chat_turn_dir, get_run_dir
+from api.schemas import AddChatLinkRequest, ChatMessageIn
 from api.status import extract_reply_text, post_halt_chat_message, run_status, status_after_invoke
 
 log = logging.getLogger(__name__)
@@ -179,6 +184,64 @@ async def post_chat_message(run_uuid: str, req: ChatMessageIn):
     }
 
     return {"status": "running", "run_uuid": run_uuid, "user_message_seq": user_seq}
+
+
+def _require_run(run_uuid: str, what: str) -> None:
+    """404 unless run_uuid is a well-formed id whose run directory exists."""
+    if not is_valid_run_id(run_uuid) or not get_run_dir(run_uuid).exists():
+        raise HTTPException(status_code=404, detail=f"{what} '{run_uuid}' not found")
+
+
+def _sync_run_json_links(run_uuid: str, linked_runs: list[dict]) -> None:
+    """
+    Mirror the link list into run.json — but never while a worker thread
+    may be rewriting that file (it rewrites run.json on every status
+    change, and a read-modify-write from here could clobber a terminal
+    status). The chat_links table is authoritative either way; the mirror
+    catches up on the next link change made while the run is idle.
+    """
+    if run_status(run_uuid) in state.ACTIVE_STATUSES:
+        log.debug("Run %s is active — skipping run.json link mirror", run_uuid)
+        return
+    mirror_links_into_run_json(get_run_dir(run_uuid), linked_runs)
+
+
+@router.post("/chat/{run_uuid}/links")
+async def add_link(run_uuid: str, req: AddChatLinkRequest):
+    """
+    Link this chat to another run's ARTIFACTS (never its chat history).
+    Idempotent per (run, target, link_type). turn_seq None = the target's
+    latest artifacts; an integer >= 1 snapshots that turn.
+    """
+    from storage.chat_store import add_chat_link, get_chat_links
+
+    if req.turn_seq is not None and req.turn_seq < 1:
+        raise HTTPException(status_code=400, detail="turn_seq must be >= 1")
+    _require_run(run_uuid, "Run")
+    if req.target_run_uuid == run_uuid:
+        raise HTTPException(status_code=400, detail="A chat cannot be linked to itself")
+    _require_run(req.target_run_uuid, "Target run")
+
+    add_chat_link(run_uuid, req.target_run_uuid, req.turn_seq, req.link_type)
+    linked_runs = get_chat_links(run_uuid)
+    _sync_run_json_links(run_uuid, linked_runs)
+    return {"run_uuid": run_uuid, "linked_runs": linked_runs}
+
+
+@router.delete("/chat/{run_uuid}/links/{target_uuid}")
+async def remove_link(run_uuid: str, target_uuid: str):
+    """
+    Remove every link from this chat to target_uuid. The target run does
+    not have to still exist (that is exactly when a stale link needs
+    cleaning up), and removing a link that isn't there is not an error.
+    """
+    from storage.chat_store import get_chat_links, remove_chat_link
+
+    _require_run(run_uuid, "Run")
+    remove_chat_link(run_uuid, target_uuid)
+    linked_runs = get_chat_links(run_uuid)
+    _sync_run_json_links(run_uuid, linked_runs)
+    return {"run_uuid": run_uuid, "linked_runs": linked_runs}
 
 
 @router.delete("/chat/{run_uuid}/{seq}")
@@ -467,6 +530,20 @@ def _run_chat_turn_thread(
                     os.environ[k] = v
 
 
+def _load_linked_block(run_uuid: str) -> str:
+    """Linked-artifact block for this chat, or "" — never raises, so a
+    missing/corrupt link can't fail an otherwise healthy chat turn."""
+    try:
+        from storage.chat_store import get_chat_links
+        linked_runs = get_chat_links(run_uuid)
+        if not linked_runs:
+            return ""
+        return load_linked_artifacts(linked_runs, RUNS_DIR)
+    except Exception as e:
+        log.warning("Chat turn: could not load linked artifacts for %s: %s", run_uuid, e)
+        return ""
+
+
 def _run_chat_replan(
     run_uuid:            str,
     run_dir_path:        Path,
@@ -544,6 +621,14 @@ def _run_chat_replan(
         f"(Continue the task above based on the most recent user message.)"
     )
     chat_input = compose_input_with_attachments(chat_input, live_attachments)
+
+    # Artifacts (+ non-excluded attachments) of runs this chat is linked
+    # or branched to, so a follow-up turn keeps seeing them. history_text
+    # above is THIS chat's own transcript only — linked chats contribute
+    # artifacts, never messages (see api/linked_artifacts.py).
+    linked_block = _load_linked_block(run_uuid)
+    if linked_block:
+        chat_input = f"{chat_input}\n\n{linked_block}"
 
     turn_state: dict = {
         "run_dir":          turn_run_dir,

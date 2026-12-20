@@ -10,6 +10,7 @@ row being deleted. See schema_additions.sql for the rationale.
 from __future__ import annotations
 
 import logging
+from datetime import datetime, timezone
 from typing import Optional
 
 from storage.db import get_conn
@@ -170,5 +171,209 @@ def delete_chat(run_uuid: str) -> int:
         conn.commit()
         log.debug("Chat deleted: run=%s (%d messages)", run_uuid, cur.rowcount)
         return cur.rowcount
+    finally:
+        conn.close()
+
+
+# ═════════════════════════════════════════════════════════════════════
+# Chat links (manual links + branches) — ARTIFACT sharing only.
+#
+# A row here says "chat <source_run_uuid> may read the run artifacts of
+# <target_run_uuid>". It NEVER implies sharing message history: nothing
+# in this section touches the `chats` table, and the loader that consumes
+# these rows (api/linked_artifacts.py) deliberately has no access to it.
+#
+# Same decoupling as `chats`: no FOREIGN KEY, no cascade, so deleting a
+# run or clearing its messages can never break a link lookup. A link
+# whose target directory has since vanished is skipped by the loader.
+#
+# source_turn_seq is the turn of the TARGET run to snapshot (it is stored
+# on the source's row because the link "belongs" to the source chat).
+# NULL = "latest artifacts of the target".
+# ═════════════════════════════════════════════════════════════════════
+
+_LINK_TYPES = ("manual", "branch")
+
+_CHAT_LINKS_DDL = (
+    """
+    CREATE TABLE IF NOT EXISTS chat_links (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source_run_uuid TEXT NOT NULL,
+      target_run_uuid TEXT NOT NULL,
+      source_turn_seq INTEGER NULL,
+      link_type TEXT NOT NULL DEFAULT 'manual',
+      created_at TEXT NOT NULL,
+      UNIQUE(source_run_uuid, target_run_uuid, link_type)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_chat_links_source ON chat_links(source_run_uuid)",
+    "CREATE INDEX IF NOT EXISTS idx_chat_links_target ON chat_links(target_run_uuid)",
+)
+
+# SQLite's default SQLITE_MAX_VARIABLE_NUMBER is 999 on older builds.
+_IN_CHUNK = 500
+
+
+def init_chat_links_table(conn=None) -> None:
+    """
+    Idempotently create chat_links + its indexes. Safe to call from DB
+    init (storage/db.py) if you want it created eagerly, but every helper
+    below also calls it, so no migration step is required.
+    """
+    own = conn is None
+    if own:
+        conn = get_conn()
+    try:
+        for stmt in _CHAT_LINKS_DDL:
+            conn.execute(stmt)
+        conn.commit()
+    finally:
+        if own:
+            conn.close()
+
+
+def _open_links_conn():
+    conn = get_conn()
+    try:
+        init_chat_links_table(conn)
+    except Exception:
+        conn.close()
+        raise
+    return conn
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _row_to_ref(row) -> dict:
+    """chat_links row -> LinkedRunRef dict (see shared context section 3.1)."""
+    return {
+        "run_uuid":   row["target_run_uuid"],
+        "turn_seq":   row["source_turn_seq"],
+        "link_type":  row["link_type"],
+        "created_at": row["created_at"],
+    }
+
+
+def add_chat_link(
+    source_run_uuid: str,
+    target_run_uuid: str,
+    source_turn_seq: Optional[int] = None,
+    link_type: str = "manual",
+) -> dict:
+    """
+    Link source -> target (artifacts only). Idempotent per
+    (source, target, link_type): a repeat insert updates turn_seq and
+    returns the existing row rather than creating a duplicate.
+    Returns the LinkedRunRef dict. Raises ValueError on a self-link, a
+    turn_seq < 1, or an unknown link_type (routers turn these into 400s
+    before ever getting here; this is the backstop).
+    """
+    if source_run_uuid == target_run_uuid:
+        raise ValueError("a chat cannot be linked to itself")
+    if source_turn_seq is not None and source_turn_seq < 1:
+        raise ValueError("turn_seq must be >= 1")
+    if link_type not in _LINK_TYPES:
+        raise ValueError(f"link_type must be one of {_LINK_TYPES}")
+
+    conn = _open_links_conn()
+    try:
+        conn.execute(
+            """
+            INSERT INTO chat_links
+                (source_run_uuid, target_run_uuid, source_turn_seq, link_type, created_at)
+            VALUES (?,?,?,?,?)
+            ON CONFLICT(source_run_uuid, target_run_uuid, link_type)
+            DO UPDATE SET source_turn_seq = excluded.source_turn_seq
+            """,
+            (source_run_uuid, target_run_uuid, source_turn_seq, link_type, _now_iso()),
+        )
+        conn.commit()
+        row = conn.execute(
+            """
+            SELECT * FROM chat_links
+            WHERE source_run_uuid = ? AND target_run_uuid = ? AND link_type = ?
+            """,
+            (source_run_uuid, target_run_uuid, link_type),
+        ).fetchone()
+        log.debug("Chat link added: %s -> %s (%s)", source_run_uuid, target_run_uuid, link_type)
+        return _row_to_ref(row)
+    finally:
+        conn.close()
+
+
+def remove_chat_link(source_run_uuid: str, target_run_uuid: str) -> bool:
+    """
+    Remove every link (any link_type) from source to target. Returns True
+    if at least one row was deleted.
+    """
+    conn = _open_links_conn()
+    try:
+        cur = conn.execute(
+            "DELETE FROM chat_links WHERE source_run_uuid = ? AND target_run_uuid = ?",
+            (source_run_uuid, target_run_uuid),
+        )
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def get_chat_links(source_run_uuid: str) -> list[dict]:
+    """LinkedRunRef dicts for one chat, oldest link first."""
+    conn = _open_links_conn()
+    try:
+        rows = conn.execute(
+            "SELECT * FROM chat_links WHERE source_run_uuid = ? ORDER BY id ASC",
+            (source_run_uuid,),
+        ).fetchall()
+        return [_row_to_ref(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def get_links_for_runs(run_uuids: list[str]) -> dict[str, list[dict]]:
+    """
+    Batched version of get_chat_links for GET /runs — one IN (...) query
+    per 500 runs instead of one query per run. Every requested uuid is
+    present in the result (empty list when it has no links), so callers
+    can index without .get() and Bot 2 never sees an undefined
+    linked_runs.
+    """
+    out: dict[str, list[dict]] = {u: [] for u in run_uuids}
+    unique = list(out.keys())
+    if not unique:
+        return out
+
+    conn = _open_links_conn()
+    try:
+        for i in range(0, len(unique), _IN_CHUNK):
+            chunk = unique[i:i + _IN_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            rows = conn.execute(
+                f"SELECT * FROM chat_links WHERE source_run_uuid IN ({placeholders}) ORDER BY id ASC",
+                chunk,
+            ).fetchall()
+            for r in rows:
+                out[r["source_run_uuid"]].append(_row_to_ref(r))
+        return out
+    finally:
+        conn.close()
+
+
+def get_parent_run(source_run_uuid: str) -> Optional[str]:
+    """The run this chat was branched from (earliest 'branch' link), if any."""
+    conn = _open_links_conn()
+    try:
+        row = conn.execute(
+            """
+            SELECT target_run_uuid FROM chat_links
+            WHERE source_run_uuid = ? AND link_type = 'branch'
+            ORDER BY id ASC LIMIT 1
+            """,
+            (source_run_uuid,),
+        ).fetchone()
+        return row["target_run_uuid"] if row else None
     finally:
         conn.close()

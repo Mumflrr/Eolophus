@@ -7,9 +7,9 @@ shapes they need without pulling in unrelated endpoint logic.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class AttachmentIn(BaseModel):
@@ -47,6 +47,20 @@ class AddAttachmentsIn(BaseModel):
     attachments: list[AttachmentIn]
 
 
+class LinkedRunRef(BaseModel):
+    """
+    One artifact-only link from a chat to another run (shared context
+    section 3.1). Links share run ARTIFACTS and non-excluded attachments —
+    never chat history. turn_seq None = the target's latest artifacts;
+    an integer >= 1 = snapshot of turns/<seq>/ (turn 1 falls back to the
+    top-level run artifacts).
+    """
+    run_uuid:   str
+    turn_seq:   Optional[int] = None
+    link_type:  Literal["manual", "branch"] = "manual"
+    created_at: Optional[str] = None
+
+
 class RunRequest(BaseModel):
     task:               str
     # "" / "auto" / None = let classify_node's select_profile() decide;
@@ -72,6 +86,28 @@ class RunRequest(BaseModel):
                                             # requested_profile/task_type are ignored when
                                             # pipeline is set — custom pipelines define
                                             # their own model/budget choices per step.
+    # Artifact-only chat linking / branching (shared context section 3.2).
+    # Linked chats contribute their run artifacts + non-excluded
+    # attachments to this run's input; their message history is NEVER
+    # copied or injected.
+    linked_run_uuids:     list[str]     = Field(default_factory=list)
+    branch_from_run_uuid: Optional[str] = None
+    branch_from_turn_seq: Optional[int] = None   # None = latest; else >= 1
+
+
+class BranchRunRequest(BaseModel):
+    """Body for POST /run/{run_uuid}/branch."""
+    prompt:            str
+    turn_seq:          Optional[int] = None   # None = latest; else >= 1
+    pipeline:          Optional[str] = None   # None = inherit the source run's pipeline
+    linked_run_uuids:  list[str]     = Field(default_factory=list)
+
+
+class AddChatLinkRequest(BaseModel):
+    """Body for POST /chat/{run_uuid}/links."""
+    target_run_uuid: str
+    turn_seq:        Optional[int] = None     # None = latest; else >= 1
+    link_type:       Literal["manual", "branch"] = "manual"
 
 
 class PipelineStepIn(BaseModel):
